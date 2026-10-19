@@ -82,7 +82,8 @@ test.describe('Floz Kanban', () => {
     await page.getByRole('button', { name: /Buat tugas|Create task/i }).click();
     const dialog = page.getByRole('dialog', { name: /Buat tugas|Create task/i });
     await dialog.locator('#title').fill('Recurring browser task');
-    await dialog.locator('#start_at').fill('2026-09-01T09:00');
+    await dialog.locator('#start_at').fill('2026-10-18T09:00');
+    await dialog.locator('#due_at').fill('2026-10-19T17:30');
     await dialog.locator('#enable_recurring').check();
     await expect(dialog.getByText(/Pola kustom belum didukung|CUSTOM recurrence is not supported/i)).toBeVisible();
     await dialog.locator('#recurrence_frequency').selectOption('WEEKLY');
@@ -90,14 +91,21 @@ test.describe('Floz Kanban', () => {
     await dialog.locator('#recurrence_timezone').fill('Asia/Jakarta');
     await dialog.locator('#recurrence_occurrence_limit').fill('3');
     await expect(dialog.locator('#recurrence_end_date')).toBeDisabled();
+    const saved = page.waitForResponse(r => r.url().endsWith(`/workspaces/${workspaceId}/recurring-tasks`) && r.request().method() === 'POST');
     await dialog.getByRole('button', { name: /Buat|Create/i, exact: true }).click();
+    const response = await saved;
+    expect(response.status()).toBe(201);
+    expect(response.request().postDataJSON()).toMatchObject({ due_time: '17:30', due_day_offset: 1 });
 
     await expect(dialog).toBeHidden();
     await expect(page.getByText('Recurring browser task')).toBeVisible();
-    const rule = (await sql`SELECT id,frequency,interval_value,timezone,occurrence_limit FROM recurrence_rules WHERE workspace_id=${workspaceId}`)[0];
+    const rule = (await sql`SELECT id,frequency,interval_value,timezone,occurrence_limit,template_snapshot FROM recurrence_rules WHERE workspace_id=${workspaceId}`)[0];
     expect(rule).toMatchObject({ frequency: 'WEEKLY', interval_value: 2, timezone: 'Asia/Jakarta', occurrence_limit: 3 });
-    const occurrence = (await sql`SELECT o.task_id,t.title FROM recurrence_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.recurrence_rule_id=${rule.id}`)[0];
+    expect(rule.template_snapshot).toMatchObject({ due_time: '17:30', due_day_offset: 1 });
+    const occurrence = (await sql`SELECT o.task_id,t.title,t.start_at,t.due_at FROM recurrence_occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.recurrence_rule_id=${rule.id}`)[0];
     expect(occurrence).toMatchObject({ title: 'Recurring browser task' });
+    expect(new Date(occurrence.start_at).toISOString()).toBe('2026-10-18T02:00:00.000Z');
+    expect(new Date(occurrence.due_at).toISOString()).toBe('2026-10-19T10:30:00.000Z');
     await page.reload();
     await expect(page.getByText('Recurring browser task')).toBeVisible();
     await sql.end();

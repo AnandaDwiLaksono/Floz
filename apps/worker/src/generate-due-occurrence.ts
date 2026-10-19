@@ -1,20 +1,9 @@
 import type { Sql } from 'postgres';
-import { resolveNextOccurrence } from '@floz/domain';
+import { resolveNextOccurrence, resolveSnapshotDueAt } from '@floz/domain';
 import { createTaskAssigneesTx, createTaskRecordTx, validateTaskTemplateReferences, writeTaskHistoryTx } from '@floz/database';
 
 type Rule = { id: string; workspace_id: string; frequency: 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'CUSTOM'; interval_value: number; start_at: Date | string; end_at: Date | string | null; occurrence_limit: number | null; timezone: string; next_run_at: Date | string | null; is_active: boolean; anchor_day: number | null; generated_count: number; template_snapshot: Record<string, unknown>; created_by: string };
 export type GenerateDueOccurrenceInput = { sql: Sql; recurrenceRuleId: string; now: Date };
-
-function dueAt(scheduledFor: Date, value: unknown, timezone: string) {
-  if (typeof value !== 'string' || !/^\d{2}:\d{2}(:\d{2})?$/.test(value)) return null;
-  const [hour, minute, second = '0'] = value.split(':');
-  const local = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(scheduledFor).split('-').map(Number);
-  const guess = new Date(Date.UTC(local[0], local[1] - 1, local[2], Number(hour), Number(minute), Number(second)));
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(guess);
-  const values = Object.fromEntries(parts.map((part) => [part.type, Number(part.value)]));
-  const offset = Date.UTC(values.year, values.month - 1, values.day, values.hour, values.minute, values.second) - guess.getTime();
-  return new Date(guess.getTime() - offset).toISOString();
-}
 
 export async function generateDueOccurrence(input: GenerateDueOccurrenceInput): Promise<'generated' | 'noop'> {
   return input.sql.begin(async (sql) => {
@@ -26,7 +15,7 @@ export async function generateDueOccurrence(input: GenerateDueOccurrenceInput): 
     try {
       await sql.savepoint(async (taskSql) => {
         const workflow = await validateTaskTemplateReferences(taskSql, rule.workspace_id, { workflow_id: typeof template.workflow_id === 'string' ? template.workflow_id : undefined, status_id: typeof template.status_id === 'string' ? template.status_id : undefined, team_id: typeof template.team_id === 'string' ? template.team_id : null });
-        const task = await createTaskRecordTx(taskSql, rule.workspace_id, rule.created_by, { title: typeof template.title === 'string' ? template.title : '', description: typeof template.description === 'string' ? template.description : null, priority: typeof template.priority === 'string' ? template.priority : 'MEDIUM', workflow_id: workflow.workflow_id, status_id: typeof template.status_id === 'string' ? template.status_id : workflow.status_id, team_id: typeof template.team_id === 'string' ? template.team_id : null, recurrence_rule_id: rule.id, start_at: scheduledFor.toISOString(), due_at: dueAt(scheduledFor, template.due_time, rule.timezone) }, workflow);
+        const task = await createTaskRecordTx(taskSql, rule.workspace_id, rule.created_by, { title: typeof template.title === 'string' ? template.title : '', description: typeof template.description === 'string' ? template.description : null, priority: typeof template.priority === 'string' ? template.priority : 'MEDIUM', workflow_id: workflow.workflow_id, status_id: typeof template.status_id === 'string' ? template.status_id : workflow.status_id, team_id: typeof template.team_id === 'string' ? template.team_id : null, recurrence_rule_id: rule.id, start_at: scheduledFor.toISOString(), due_at: resolveSnapshotDueAt(scheduledFor, template, rule.timezone) }, workflow);
         await createTaskAssigneesTx(taskSql, rule.workspace_id, task.id, rule.created_by, (Array.isArray(template.assignee_ids) ? template.assignee_ids.filter((value): value is string => typeof value === 'string') : []).map((user_id) => ({ user_id, is_primary: user_id === template.primary_assignee_id })));
         await writeTaskHistoryTx(taskSql, task.id, rule.created_by, { recurrence_rule_id: rule.id, scheduled_for: scheduledFor.toISOString() });
         await taskSql`UPDATE task_history SET event_type='RECURRING_GENERATED' WHERE task_id=${task.id} AND event_type='CREATED'`;

@@ -132,5 +132,10 @@ export function getWorkspaceDateTime(value: string, timezone: string): string {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
   if (!match) throw new Error('Invalid workspace date-time');
   const date = { year: Number(match[1]), month: Number(match[2]), day: Number(match[3]) };
-  return fromZoned(date, timezone, Number(match[4]), Number(match[5])).toISOString();
+  const initial = fromZoned(date, timezone, Number(match[4]), Number(match[5]));
+  const stamp = (parts: Record<string, number>) => Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+  const target = Date.UTC(date.year, date.month - 1, date.day, Number(match[4]), Number(match[5]));
+  const instant = new Date(initial.getTime() + target - stamp(zonedParts(initial, timezone)));
+  if (getWorkspaceDateTimeInput(instant.toISOString(), timezone) !== value) throw new Error('Invalid workspace date-time');
+  return instant.toISOString();
 }

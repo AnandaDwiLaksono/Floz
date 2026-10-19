@@ -61,6 +61,14 @@ describe('calendar-time', () => {
     expect(getWorkspaceDateTime('2026-11-01T09:00', 'America/New_York')).toBe('2026-11-01T14:00:00.000Z');
   });
 
+  it.each(['2026-02-30T09:00', '2026-10-18T24:00', '2027-03-14T02:30'])('rejects invalid local input %s without normalizing it', (value) => {
+    expect(() => getWorkspaceDateTime(value, 'America/New_York')).toThrow('Invalid workspace date-time');
+  });
+  it('converts valid post-DST-transition early hours without clock drift', () => {
+    expect(getWorkspaceDateTime('2027-03-14T03:30', 'America/New_York')).toBe('2027-03-14T07:30:00.000Z');
+    expect(getWorkspaceDateTime('2027-11-07T02:30', 'America/New_York')).toBe('2027-11-07T07:30:00.000Z');
+  });
+
   it('renders scheduled tasks on every visible workspace-local day they overlap', () => {
     expect(getTaskCalendarDayKeys(
       { start_at: '2026-07-31T16:00:00.000Z', due_at: '2026-08-02T18:00:00.000Z', is_deadline_only: false },

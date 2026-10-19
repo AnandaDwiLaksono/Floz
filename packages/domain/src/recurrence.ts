@@ -113,6 +113,33 @@ export function resolveNextOccurrenceAfterUpdate(input: RecurrenceUpdateInput): 
   return nextCandidate(input, new Date(Math.max(input.effectiveChangeTime.getTime(), input.latestGeneratedScheduledFor.getTime())));
 }
 
+export function resolveOccurrenceDueAt(scheduledFor: Date, value: unknown, timezone: string, dayOffset: unknown = 0): string | null {
+  if (typeof dayOffset !== 'number' || !Number.isSafeInteger(dayOffset) || dayOffset < 0) throw new Error('VALIDATION_ERROR');
+  if (value == null) {
+    if (dayOffset !== 0) throw new Error('VALIDATION_ERROR');
+    return null;
+  }
+  if (typeof value !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(value)) throw new Error('VALIDATION_ERROR');
+  const [hour, minute, second = 0] = value.split(':').map(Number);
+  const local = { ...addDays(parts(scheduledFor, timezone), dayOffset), hour, minute, second, millisecond: 0 };
+  const stamp = (time: LocalTime) => Date.UTC(time.year, time.month - 1, time.day, time.hour, time.minute, time.second, time.millisecond);
+  if (!Number.isFinite(stamp(local))) throw new Error('VALIDATION_ERROR');
+  const initial = fromLocal(local, timezone);
+  const due = new Date(initial.getTime() + stamp(local) - stamp(parts(initial, timezone)));
+  if (stamp(parts(due, timezone)) !== stamp(local)) throw new Error('VALIDATION_ERROR');
+  validateGeneratedSchedule(scheduledFor, due);
+  return due.toISOString();
+}
+
+export function resolveSnapshotDueAt(scheduledFor: Date, snapshot: Record<string, unknown>, timezone: string): string | null {
+  if (Object.prototype.hasOwnProperty.call(snapshot, 'due_day_offset')) {
+    if (snapshot.due_day_offset === undefined) throw new Error('VALIDATION_ERROR');
+    return resolveOccurrenceDueAt(scheduledFor, snapshot.due_time, timezone, snapshot.due_day_offset);
+  }
+  if (snapshot.due_time != null && (typeof snapshot.due_time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(snapshot.due_time))) return null;
+  return resolveOccurrenceDueAt(scheduledFor, snapshot.due_time, timezone);
+}
+
 export function validateGeneratedSchedule(startAt: Date | null, dueAt: Date | null): void {
   if (startAt && dueAt && dueAt < startAt) throw new Error('VALIDATION_ERROR');
 }

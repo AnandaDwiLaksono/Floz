@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Inject, NotFoundException } from '@nestjs/common';
 import type { Sql, TransactionSql } from 'postgres';
-import { resolveFirstOccurrence, resolveNextOccurrence, resolveNextOccurrenceAfterUpdate, validateExecutableRecurrence } from '@floz/domain';
+import { resolveFirstOccurrence, resolveNextOccurrence, resolveNextOccurrenceAfterUpdate, resolveOccurrenceDueAt, resolveSnapshotDueAt, validateExecutableRecurrence } from '@floz/domain';
 import { AuthService } from './auth';
 import { createTaskAssigneesTx, createTaskRecordTx, validateTaskTemplateReferences, writeTaskHistoryTx } from './task-core';
 import { enqueueWakeupIntentTx } from './outbox.service';
@@ -31,7 +31,7 @@ export class RecurrenceService {
   constructor(@Inject(AuthService) private readonly authService: AuthService) {}
   private get sql(): RootSql { return this.authService.database.sql; }
   private schedule(row: RuleRow) { return { frequency: row.frequency, intervalValue: row.interval_value, timezone: row.timezone, startAt: new Date(row.start_at), endAt: row.end_at, occurrenceLimit: row.occurrence_limit, anchorDay: row.anchor_day, generatedCount: row.generated_count }; }
-  private async getRule(sql: SqlClient, workspaceId: string, id: string) { const row = (await sql<RuleRow[]>`SELECT * FROM recurrence_rules WHERE id=${id} AND workspace_id=${workspaceId}`)[0]; if (!row) throw new NotFoundException('NOT_FOUND'); return row; }
+  private async getRule(sql: SqlClient, workspaceId: string, id: string, forUpdate = false) { const row = (await sql<RuleRow[]>`SELECT * FROM recurrence_rules WHERE id=${id} AND workspace_id=${workspaceId}${forUpdate ? sql` FOR UPDATE` : sql``}`)[0]; if (!row) throw new NotFoundException('NOT_FOUND'); return row; }
   private async getTask(sql: SqlClient, workspaceId: string, id: string) { const row = (await sql<TaskRow[]>`SELECT t.*,s.code AS status_code,s.name AS status_name,s.category AS status_category,s.is_active AS status_is_active FROM tasks t JOIN task_statuses s ON s.id=t.status_id WHERE t.id=${id} AND t.workspace_id=${workspaceId} AND t.deleted_at IS NULL`)[0]; if (!row) throw new NotFoundException('NOT_FOUND'); const assignees = await sql<{ user_id: string; is_primary: boolean; full_name: string }[]>`SELECT ta.user_id,ta.is_primary,u.name AS full_name FROM task_assignees ta JOIN users u ON u.id=ta.user_id WHERE ta.task_id=${id} ORDER BY ta.is_primary DESC,u.name`; return task(row, assignees); }
   private async validateAssignees(sql: SqlClient, workspaceId: string, ids: string[]) { for (const id of ids) if (!(await sql`SELECT user_id FROM workspace_memberships WHERE workspace_id=${workspaceId} AND user_id=${id} AND status='ACTIVE'`)[0]) throw new BadRequestException('CROSS_WORKSPACE_REFERENCE'); }
   async create(workspaceId: string, actorId: string, idempotencyKey: string | undefined, input: CreateRecurringTaskDto) {
@@ -43,15 +43,17 @@ export class RecurrenceService {
       if (existing?.recurrence_rule_id && existing.first_occurrence_task_id) return { ...rule(await this.getRule(sql, workspaceId, existing.recurrence_rule_id)), first_occurrence: await this.getTask(sql, workspaceId, existing.first_occurrence_task_id) };
       let firstAt: Date;
       let nextRunAt: Date | null;
+      let dueAt: string | null;
       try {
         validateExecutableRecurrence({ frequency: input.frequency, intervalValue: input.interval_value, timezone: input.timezone, startAt: new Date(input.start_at), endAt: input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit ?? null });
         firstAt = resolveFirstOccurrence({ frequency: input.frequency, intervalValue: input.interval_value, timezone: input.timezone, startAt: new Date(input.start_at), endAt: input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit ?? null });
+        dueAt = resolveOccurrenceDueAt(firstAt, input.due_time, input.timezone, input.due_day_offset);
         nextRunAt = resolveNextOccurrence({ frequency: input.frequency, intervalValue: input.interval_value, timezone: input.timezone, startAt: new Date(input.start_at), endAt: input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit ?? null, generatedCount: 1, latestGeneratedScheduledFor: firstAt });
       } catch (error) { rethrowRecurrenceValidation(error); }
       await this.validateAssignees(sql, workspaceId, input.assignee_ids ?? []);
       const workflow = await validateTaskTemplateReferences(sql, workspaceId, { title: input.title, description: input.description ?? null, workflow_id: input.workflow_id, status_id: input.status_id, priority: input.priority, team_id: input.team_id, start_at: firstAt.toISOString(), due_at: null });
       const created = (await sql<{ id: string }[]>`INSERT INTO recurrence_rules(workspace_id,name,frequency,interval_value,start_at,end_at,occurrence_limit,timezone,next_run_at,is_active,generated_count,rule_config,template_snapshot,created_by) VALUES(${workspaceId},${input.name},${input.frequency},${input.interval_value},${input.start_at},${input.end_at ?? null},${input.occurrence_limit ?? null},${input.timezone},${nextRunAt?.toISOString() ?? null},true,1,${JSON.stringify({})}::jsonb,${JSON.stringify(input)}::jsonb,${actorId}) RETURNING id`)[0];
-      const taskRow = await createTaskRecordTx(sql, workspaceId, actorId, { title: input.title, description: input.description ?? null, priority: input.priority, workflow_id: workflow.workflow_id, status_id: workflow.status_id, team_id: input.team_id, start_at: firstAt.toISOString(), due_at: null }, workflow);
+      const taskRow = await createTaskRecordTx(sql, workspaceId, actorId, { title: input.title, description: input.description ?? null, priority: input.priority, workflow_id: workflow.workflow_id, status_id: workflow.status_id, team_id: input.team_id, start_at: firstAt.toISOString(), due_at: dueAt }, workflow);
       await createTaskAssigneesTx(sql, workspaceId, taskRow.id, actorId, (input.assignee_ids ?? []).map((user_id) => ({ user_id, is_primary: user_id === input.primary_assignee_id })));
       await sql`UPDATE tasks SET recurrence_rule_id=${created.id} WHERE id=${taskRow.id}`;
       await sql`INSERT INTO recurrence_occurrences(workspace_id,recurrence_rule_id,scheduled_for,task_id) VALUES(${workspaceId},${created.id},${firstAt.toISOString()},${taskRow.id})`;
@@ -77,7 +79,7 @@ export class RecurrenceService {
   async get(workspaceId: string, id: string) { return rule(await this.getRule(this.sql, workspaceId, id)); }
   async update(workspaceId: string, id: string, input: UpdateRecurrenceRuleDto) {
     return this.sql.begin(async (sql: TransactionSql) => {
-      const current = await this.getRule(sql, workspaceId, id);
+      const current = await this.getRule(sql, workspaceId, id, true);
        if (input.assignee_ids || input.primary_assignee_id) await this.validateAssignees(sql, workspaceId, [...(input.assignee_ids ?? []), ...(input.primary_assignee_id ? [input.primary_assignee_id] : [])]);
        if (input.team_id && !(await sql`SELECT id FROM teams WHERE id=${input.team_id} AND workspace_id=${workspaceId}`)[0]) throw new BadRequestException('TEAM_SCOPE_MISMATCH');
        const targetTeamId = input.team_id !== undefined ? input.team_id : (current.template_snapshot as Record<string, unknown>)?.team_id as string | null | undefined;
@@ -96,7 +98,13 @@ export class RecurrenceService {
        const schedule = { ...this.schedule(current), frequency: (input.frequency ?? current.frequency) as 'DAILY' | 'WEEKLY' | 'MONTHLY', intervalValue: input.interval_value ?? current.interval_value, timezone: input.timezone ?? current.timezone, startAt: new Date(input.start_at ?? current.start_at), endAt: input.end_at === undefined ? current.end_at : input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit === undefined ? current.occurrence_limit : input.occurrence_limit };
        const latestGeneratedScheduledFor = new Date(latest);
        try { validateExecutableRecurrence(schedule); if (schedule.endAt && schedule.endAt < latestGeneratedScheduledFor) throw new Error('VALIDATION_ERROR'); } catch (error) { rethrowRecurrenceValidation(error); }
-       const nextRunAt = changed ? resolveNextOccurrenceAfterUpdate({ ...schedule, latestGeneratedScheduledFor, effectiveChangeTime: new Date() }) : current.next_run_at;
+       const nextRunAt = changed ? resolveNextOccurrenceAfterUpdate({ ...schedule, latestGeneratedScheduledFor, effectiveChangeTime: new Date() }) : current.next_run_at ? new Date(current.next_run_at) : null;
+       const template = { ...current.template_snapshot, ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) };
+       try {
+         const scheduledFor = new Date(nextRunAt ?? schedule.startAt);
+         if (input.due_time !== undefined || input.due_day_offset !== undefined) resolveOccurrenceDueAt(scheduledFor, template.due_time, schedule.timezone, template.due_day_offset);
+         else resolveSnapshotDueAt(scheduledFor, template, schedule.timezone);
+       } catch (error) { rethrowRecurrenceValidation(error); }
        await sql`DELETE FROM outbox_events WHERE aggregate_id=${id} AND aggregate_type='recurrence_rule' AND event_type='RECURRENCE_WAKEUP' AND status='PENDING'`;
        await sql`UPDATE recurrence_rules SET name=COALESCE(${input.name ?? null},name),frequency=COALESCE(${input.frequency ?? null},frequency),interval_value=COALESCE(${input.interval_value ?? null},interval_value),timezone=COALESCE(${input.timezone ?? null},timezone),start_at=COALESCE(${input.start_at ?? null},start_at),end_at=CASE WHEN ${input.end_at === undefined} THEN end_at ELSE ${input.end_at ? input.end_at : null} END,occurrence_limit=CASE WHEN ${input.occurrence_limit === undefined} THEN occurrence_limit ELSE ${input.occurrence_limit ?? null} END,next_run_at=${nextRunAt ? nextRunAt.toISOString() : null},template_snapshot=template_snapshot || ${JSON.stringify(input)}::jsonb,updated_at=NOW() WHERE id=${id} AND workspace_id=${workspaceId}`;
        if (nextRunAt) await sql`INSERT INTO outbox_events(workspace_id,aggregate_type,aggregate_id,event_type,payload,available_at) VALUES(${workspaceId},'recurrence_rule',${id},'RECURRENCE_WAKEUP',${JSON.stringify({ recurrence_rule_id: id })}::jsonb,${nextRunAt.toISOString()})`;

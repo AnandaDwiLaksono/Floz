@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from './test-request.js';
 import { Test } from '@nestjs/testing';
 import { type INestApplication, ValidationPipe } from '@nestjs/common';
@@ -456,6 +456,141 @@ describe('API', () => {
     await request(app!.getHttpServer()).get(`/api/v1/workspaces/${f.workspaceId}/calendar/tasks`).set('Cookie', f.memberCookie).query({ ...query, assignee_id: 'not-a-uuid' }).expect(400).expect(({ body }) => expect(body.message).toBe('VALIDATION_ERROR'));
   });
 
+  it.each([
+    ['Etc/UTC', '2026-10-18T01:00:00.000Z', '17:30', undefined, '2026-10-18T17:30:00.000Z'],
+    ['Asia/Jakarta', '2026-10-17T18:00:00.000Z', '17:30:45', 0, '2026-10-18T10:30:45.000Z'],
+    ['UTC', '2026-10-18T01:00:00.000Z', '17:30', 1, '2026-10-19T17:30:00.000Z'],
+    ['Asia/Jakarta', '2026-12-30T18:00:00.000Z', '17:30', 3, '2027-01-03T10:30:00.000Z'],
+    ['America/New_York', '2027-03-13T14:00:00.000Z', '03:30', 1, '2027-03-14T07:30:00.000Z'],
+    ['America/New_York', '2027-11-06T13:00:00.000Z', '02:30', 1, '2027-11-07T07:30:00.000Z'],
+    ['Etc/UTC', '2026-10-18T01:00:00.000Z', null, undefined, null],
+    ['Asia/Jakarta', '2026-10-17T18:00:00.000Z', undefined, 0, null],
+  ])('persists first recurring deadline in %s (%s, %s)', async (timezone, start_at, due_time, due_day_offset, expectedDue) => {
+    const f = await fixture(app!);
+    const { sql: db } = createDatabase(databaseUrl);
+    try {
+      await db`UPDATE workspaces SET timezone=${timezone} WHERE id=${f.workspaceId}`;
+      const payload = { name: 'Deadline regression', title: 'Deadline regression', frequency: 'DAILY', interval_value: 1, timezone, start_at, due_time, due_day_offset };
+      const key = randomUUID();
+      const created = await request(app!.getHttpServer()).post(`/api/v1/workspaces/${f.workspaceId}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', key).send(payload).expect(201);
+      expect(created.body.data.first_occurrence).toMatchObject({ start_at, due_at: expectedDue });
+      const [stored] = await db`SELECT t.start_at,t.due_at,r.template_snapshot FROM tasks t JOIN recurrence_rules r ON r.id=t.recurrence_rule_id WHERE t.id=${created.body.data.first_occurrence.id}`;
+      expect(new Date(stored.start_at).toISOString()).toBe(start_at);
+      expect(stored.due_at ? new Date(stored.due_at).toISOString() : null).toBe(expectedDue);
+      expect(stored.template_snapshot.due_time ?? null).toBe(due_time ?? null);
+      expect(stored.template_snapshot.due_day_offset).toBe(due_day_offset);
+      const replay = await request(app!.getHttpServer()).post(`/api/v1/workspaces/${f.workspaceId}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', key).send(payload).expect(201);
+      expect(replay.body).toEqual(created.body);
+      const ordinary = await request(app!.getHttpServer()).post(`/api/v1/workspaces/${f.workspaceId}/tasks`).set('Cookie', f.memberCookie).send({ title: 'Ordinary deadline regression', start_at, due_at: expectedDue }).expect(201);
+      expect(new Date(ordinary.body.data.start_at).toISOString()).toBe(start_at);
+      expect(ordinary.body.data.due_at ? new Date(ordinary.body.data.due_at).toISOString() : null).toBe(expectedDue);
+      expect(ordinary.body.data.recurrence_rule_id).toBeNull();
+    } finally { await db.end(); }
+  });
+
+  it('validates recurring deadline inputs and updates only future templates', async () => {
+    const f = await fixture(app!);
+    const { sql: db } = createDatabase(databaseUrl);
+    const base = `/api/v1/workspaces/${f.workspaceId}`;
+    const payload = { name: 'Cross-day', title: 'Cross-day', frequency: 'DAILY', interval_value: 1, timezone: 'UTC', start_at: '2027-03-13T09:00:00Z', due_time: '17:30', due_day_offset: 1 };
+    try {
+      for (const invalid of [{ due_day_offset: -1 }, { due_day_offset: 1.5 }, { due_day_offset: null }, { due_day_offset: '1' }, { due_time: null }, { due_time: '' }, { due_time: '24:00' }, { due_time: '17:60' }, { start_at: '2027-02-30T09:00:00Z' }, { start_at: '2027-03-13T09:00' }, { timezone: 'Invalid/Zone' }, { timezone: 'America/New_York', due_time: '02:30', start_at: '2027-03-13T14:00:00Z' }]) {
+        await request(app!.getHttpServer()).post(`${base}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send({ ...payload, ...invalid }).expect(400);
+      }
+      expect((await db`SELECT id FROM recurrence_rules WHERE workspace_id=${f.workspaceId}`)).toHaveLength(0);
+      const created = (await request(app!.getHttpServer()).post(`${base}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send(payload).expect(201)).body.data;
+      const path = `${base}/recurrence-rules/${created.id}`;
+      const before = await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`;
+      for (const invalid of [{ due_day_offset: -1 }, { due_day_offset: null }, { due_time: null }, { due_time: '25:00' }, { due_day_offset: 0, due_time: '08:00' }]) {
+        const response = await request(app!.getHttpServer()).patch(path).set('Cookie', f.memberCookie).send(invalid);
+        expect(response.status, JSON.stringify(invalid)).toBe(400);
+      }
+      const patched = (await request(app!.getHttpServer()).patch(path).set('Cookie', f.memberCookie).send({ due_day_offset: 3, due_time: '18:45' }).expect(200)).body.data;
+      expect(patched.template_snapshot).toMatchObject({ due_day_offset: 3, due_time: '18:45' });
+      expect((await request(app!.getHttpServer()).get(path).set('Cookie', f.memberCookie).expect(200)).body.data.template_snapshot).toMatchObject({ due_day_offset: 3, due_time: '18:45' });
+      expect(await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`).toEqual(before);
+      const cleared = (await request(app!.getHttpServer()).patch(path).set('Cookie', f.memberCookie).send({ due_time: null, due_day_offset: 0 }).expect(200)).body.data;
+      expect(cleared.template_snapshot).toMatchObject({ due_time: null, due_day_offset: 0 });
+    } finally { await db.end(); }
+  });
+
+  it.each(['clear-first', 'offset-first'])('serializes concurrent recurring deadline PATCH (%s)', async (order) => {
+    const f = await fixture(app!);
+    const { sql: db } = createDatabase(databaseUrl, { max: 2 });
+    const base = `/api/v1/workspaces/${f.workspaceId}`;
+    const created = (await request(app!.getHttpServer()).post(`${base}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send({ name: 'Concurrent deadline', title: 'Concurrent deadline', frequency: 'DAILY', interval_value: 1, timezone: 'UTC', start_at: '2027-03-13T09:00:00Z', due_time: '17:30', due_day_offset: 1 }).expect(201)).body.data;
+    const historical = await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`;
+    const pending: Promise<unknown>[] = [];
+    let release = () => {};
+    let gate: Promise<unknown> | undefined;
+    try {
+      // Hold the existing wake-up row so the first PATCH pauses after validating its template.
+      let locked = () => {};
+      const ready = new Promise<void>((resolve) => { locked = resolve; });
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      gate = db.begin(async (sql) => {
+        await sql`SELECT id FROM outbox_events WHERE aggregate_id=${created.id} FOR UPDATE`;
+        locked();
+        await released;
+      });
+      await ready;
+      const clear = { name: 'Cleared deadline', due_time: null, due_day_offset: 0 };
+      const offset = { title: 'Updated offset', due_day_offset: 2 };
+      const patch = (body: typeof clear | typeof offset) => request(app!.getHttpServer()).patch(`${base}/recurrence-rules/${created.id}`).set('Cookie', f.memberCookie).send(body).then((response) => response);
+      const first = patch(order === 'clear-first' ? clear : offset);
+      pending.push(first);
+      const waiting = () => db<{ query: string }[]>`SELECT query FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%outbox_events%' AND query LIKE 'DELETE%'`;
+      await vi.waitFor(async () => expect(await waiting()).toHaveLength(1));
+      const second = patch(order === 'clear-first' ? offset : clear);
+      pending.push(second);
+      await vi.waitFor(async () => {
+        const blocked = await db<{ query: string }[]>`SELECT query FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%recurrence_rules%' AND query LIKE 'SELECT%'`;
+        expect(blocked).toHaveLength(1);
+        expect(blocked[0].query).toMatch(/FOR UPDATE/i);
+      });
+      release();
+      await gate;
+      const responses = await Promise.all([first, second]);
+      expect(responses.map((response) => response.status)).toEqual(order === 'clear-first' ? [200, 400] : [200, 200]);
+      const [stored] = await db`SELECT name,template_snapshot,next_run_at FROM recurrence_rules WHERE id=${created.id}`;
+      expect(stored.name).toBe(clear.name);
+      expect(stored.template_snapshot).toMatchObject({ due_time: null, due_day_offset: 0, title: order === 'clear-first' ? 'Concurrent deadline' : offset.title });
+      expect(await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`).toEqual(historical);
+      const wakeups = await db`SELECT available_at FROM outbox_events WHERE aggregate_id=${created.id} AND status='PENDING'`;
+      expect(wakeups).toHaveLength(1);
+      expect(new Date(wakeups[0].available_at).toISOString()).toBe(new Date(stored.next_run_at).toISOString());
+    } finally {
+      release();
+      await gate;
+      await Promise.allSettled(pending);
+      await db.end();
+    }
+  });
+
+  it.each(['', 'bad', '24:00'])('preserves legacy recurring malformed deadline on unrelated PATCH (%s)', async (due_time) => {
+    const f = await fixture(app!);
+    const { sql: db } = createDatabase(databaseUrl);
+    const base = `/api/v1/workspaces/${f.workspaceId}`;
+    const key = randomUUID();
+    const input = { name: 'Legacy', title: 'Legacy', frequency: 'DAILY', interval_value: 1, timezone: 'UTC', start_at: '2027-03-13T09:00:00Z' };
+    try {
+      const created = (await request(app!.getHttpServer()).post(`${base}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', key).send(input).expect(201)).body.data;
+      await db`UPDATE recurrence_rules SET template_snapshot=(template_snapshot-'due_day_offset') || ${JSON.stringify({ due_time })}::jsonb WHERE id=${created.id}`;
+      const historical = await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`;
+      await request(app!.getHttpServer()).patch(`${base}/recurrence-rules/${created.id}`).set('Cookie', f.memberCookie).send({ name: 'Renamed legacy' }).expect(200);
+      const [stored] = await db`SELECT template_snapshot FROM recurrence_rules WHERE id=${created.id}`;
+      expect(stored.template_snapshot.due_time).toBe(due_time);
+      expect(stored.template_snapshot).not.toHaveProperty('due_day_offset');
+      for (const patch of [{ due_time }, { due_day_offset: 0 }, { due_day_offset: 1 }]) {
+        await request(app!.getHttpServer()).patch(`${base}/recurrence-rules/${created.id}`).set('Cookie', f.memberCookie).send(patch).expect(400);
+      }
+      expect((await db`SELECT template_snapshot FROM recurrence_rules WHERE id=${created.id}`)[0].template_snapshot).toEqual(stored.template_snapshot);
+      expect(await db`SELECT id,start_at,due_at FROM tasks WHERE recurrence_rule_id=${created.id}`).toEqual(historical);
+      await request(app!.getHttpServer()).post(`${base}/recurring-tasks`).set('Cookie', f.memberCookie).set('Idempotency-Key', key).send(input).expect(201);
+      expect((await db`SELECT count(*)::int AS count FROM tasks WHERE recurrence_rule_id=${created.id}`)[0].count).toBe(1);
+    } finally { await db.end(); }
+  });
+
   it('implements recurrence API persistence and orchestration', async () => {
     const f = await fixture(app!);
     const { sql: db } = createDatabase(databaseUrl);
@@ -467,7 +602,7 @@ describe('API', () => {
     const valid = { name: 'Daily inspection', frequency: 'DAILY', interval_value: 1, timezone: 'Asia/Jakarta', start_at: '2026-08-27T09:00:00.000Z', title: 'Inspect pump', workflow_id: f.workflowId, team_id: team.id, assignee_ids: [f.memberId], primary_assignee_id: f.memberId };
     await request(app!.getHttpServer()).post(create).send(valid).expect(401);
     await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).send(valid).expect(400).expect(({ body }) => expect(body.message).toBe('IDEMPOTENCY_KEY_REQUIRED'));
-    for (const body of [{ ...valid, frequency: 'CUSTOM' }, { ...valid, interval_value: 0 }, { ...valid, occurrence_limit: 0 }, { ...valid, end_at: '2026-09-01T09:00:00.000Z', occurrence_limit: 2 }, { ...valid, timezone: 'UTC' }, { ...valid, workflow_id: 'not-a-uuid' }]) await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send(body).expect(400);
+    for (const body of [{ ...valid, frequency: 'CUSTOM' }, { ...valid, interval_value: 0 }, { ...valid, occurrence_limit: 0 }, { ...valid, end_at: '2026-09-01T09:00:00.000Z', occurrence_limit: 2 }, { ...valid, timezone: 'Invalid/Zone' }, { ...valid, workflow_id: 'not-a-uuid' }]) await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send(body).expect(400);
     await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send({ ...valid, team_id: otherTeam.id }).expect(400).expect(({ body }) => expect(body.message).toBe('TEAM_SCOPE_MISMATCH'));
     await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send({ ...valid, assignee_ids: [f.outsiderId], primary_assignee_id: f.outsiderId }).expect(400).expect(({ body }) => expect(body.message).toBe('CROSS_WORKSPACE_REFERENCE'));
     await request(app!.getHttpServer()).post(create).set('Cookie', f.memberCookie).set('Idempotency-Key', randomUUID()).send({ ...valid, end_at: '2026-08-26T09:00:00.000Z' }).expect(400).expect(({ body }) => expect(body.message).toBe('VALIDATION_ERROR'));

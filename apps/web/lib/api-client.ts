@@ -507,6 +507,7 @@ export const api = {
       assignee_ids?: string[];
       primary_assignee_id?: string | null;
       due_time?: string | null;
+      due_day_offset?: number;
     }, idempotencyKey: string) =>
       apiFetch<{ data: RecurringTask }>(`/workspaces/${workspaceId}/recurring-tasks`, {
         method: 'POST',

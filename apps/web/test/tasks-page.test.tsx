@@ -41,6 +41,8 @@ vi.mock('../lib/api-client', async (load) => {
         get: vi.fn(),
         update: vi.fn(),
         availableTransitions: vi.fn(),
+        create: vi.fn(),
+        createRecurring: vi.fn(),
       },
     },
   };
@@ -117,6 +119,50 @@ describe('Task 10 Task filter UI completion', () => {
     expect(screen.getByLabelText('Tenggat')).toHaveValue(due);
     fireEvent.click(screen.getByRole('button', { name: 'Simpan perubahan' }));
     await waitFor(() => expect(api.tasks.update).toHaveBeenCalledWith('workspace-1', 'task-1', expect.objectContaining({ start_at: task.start_at, due_at: task.due_at })));
+  });
+
+  it.each(['UTC', 'Asia/Jakarta'])('forwards recurring deadline time in %s, preserving an empty deadline', async (timezone) => {
+    workspace.timezone = timezone;
+    vi.mocked(api.tasks.createRecurring).mockResolvedValue({ data: {
+      id: 'rule-1', name: 'Recurring deadline', frequency: 'DAILY', interval_value: 1,
+      timezone, start_at: '2026-10-18T09:00:00.000Z', end_at: null,
+      occurrence_limit: null, next_run_at: null, first_occurrence: mockTask,
+    } });
+    render(<TasksPage />);
+    await waitFor(() => expect(api.tasks.list).toHaveBeenCalled());
+    for (const [due, offset] of [['2026-10-18T17:30', 0], ['2026-10-19T17:30', 1], ['2026-10-21T17:30', 3], ['', 0]] as const) {
+      fireEvent.click(screen.getByRole('button', { name: 'Buat tugas' }));
+      fireEvent.change(screen.getByLabelText('Judul'), { target: { value: 'Recurring deadline' } });
+      fireEvent.change(screen.getByLabelText('Mulai'), { target: { value: '2026-10-18T09:00' } });
+      fireEvent.change(screen.getByLabelText('Tenggat'), { target: { value: due } });
+      fireEvent.click(screen.getByLabelText('Tugas berulang'));
+      fireEvent.submit(screen.getByLabelText('Judul').closest('form')!);
+      await waitFor(() => expect(api.tasks.createRecurring).toHaveBeenLastCalledWith('workspace-1', expect.objectContaining({
+        timezone,
+        start_at: timezone === 'UTC' ? '2026-10-18T09:00:00.000Z' : '2026-10-18T02:00:00.000Z',
+        due_time: due ? '17:30' : null,
+        due_day_offset: offset,
+      }), expect.any(String)));
+      await waitFor(() => expect(screen.queryByLabelText('Judul')).not.toBeInTheDocument());
+    }
+    expect(api.tasks.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['UTC', 'Asia/Jakarta'])('preserves non-recurring deadline timestamps in %s', async (timezone) => {
+    workspace.timezone = timezone;
+    vi.mocked(api.tasks.create).mockResolvedValue({ data: mockTask });
+    render(<TasksPage />);
+    await waitFor(() => expect(api.tasks.list).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole('button', { name: 'Buat tugas' }));
+    fireEvent.change(screen.getByLabelText('Judul'), { target: { value: 'Ordinary deadline' } });
+    fireEvent.change(screen.getByLabelText('Mulai'), { target: { value: '2026-10-18T09:00' } });
+    fireEvent.change(screen.getByLabelText('Tenggat'), { target: { value: '2026-10-19T17:30' } });
+    fireEvent.submit(screen.getByLabelText('Judul').closest('form')!);
+    await waitFor(() => expect(api.tasks.create).toHaveBeenCalledWith('workspace-1', expect.objectContaining({
+      start_at: timezone === 'UTC' ? '2026-10-18T09:00:00.000Z' : '2026-10-18T02:00:00.000Z',
+      due_at: timezone === 'UTC' ? '2026-10-19T17:30:00.000Z' : '2026-10-19T10:30:00.000Z',
+    })));
+    expect(api.tasks.createRecurring).not.toHaveBeenCalled();
   });
 
   it('converts changed workspace-local schedule and clears an existing deadline', async () => {

@@ -368,6 +368,11 @@ export default function TasksPage() {
           throw new Error('Pilih tanggal akhir atau jumlah kemunculan, bukan keduanya.');
         }
         const primaryAssignee = assignees.find((a) => a.is_primary);
+        const startAt = getWorkspaceDateTime(createStartAt, createTimezone);
+        const dueAt = createDueAt ? getWorkspaceDateTime(createDueAt, createTimezone) : null;
+        if (dueAt && dueAt < startAt) throw new Error('Tenggat tidak boleh sebelum waktu mulai.');
+        // Civil dates only: a calendar day is not always 24 elapsed hours.
+        const dueDayOffset = dueAt ? (Date.parse(`${createDueAt.split('T')[0]}T00:00:00Z`) - Date.parse(`${createStartAt.split('T')[0]}T00:00:00Z`)) / 86400000 : 0;
         await api.tasks.createRecurring(workspaceId, {
           name: createTitle,
           title: createTitle,
@@ -377,10 +382,12 @@ export default function TasksPage() {
           team_id: createTeamId || null,
           assignee_ids: assignees.map((a) => a.user_id),
           primary_assignee_id: primaryAssignee?.user_id || null,
+          due_time: createDueAt ? createDueAt.split('T')[1] : null,
+          due_day_offset: dueDayOffset,
           frequency: createFrequency,
           interval_value: interval,
           timezone: createTimezone,
-          start_at: getWorkspaceDateTime(createStartAt, createTimezone),
+          start_at: startAt,
           ...(createEndDate ? { end_at: getWorkspaceDateTime(`${createEndDate}T23:59`, createTimezone) } : {}),
           ...(occurrenceLimit !== undefined ? { occurrence_limit: occurrenceLimit } : {}),
         }, crypto.randomUUID());

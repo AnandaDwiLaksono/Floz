@@ -61,6 +61,62 @@ describe('recurrence generation integration', () => {
     expect(task).toMatchObject({ recurrence_rule_id: ids.rule, title: 'Generated', priority: 'HIGH', team_id: ids.team, start_at: '2026-08-30 09:00:00+00', due_at: '2026-08-30 17:30:00+00' });
   });
 
+  it.each([
+    ['UTC', '2026-10-18T01:00:00.000Z', '2026-10-20T01:00:00.000Z', '17:30', undefined, '2026-10-18T17:30:00.000Z', '2026-10-20T17:30:00.000Z'],
+    ['Asia/Jakarta', '2026-10-17T18:00:00.000Z', '2026-10-19T18:00:00.000Z', '17:30:45', 1, '2026-10-19T10:30:45.000Z', '2026-10-21T10:30:45.000Z'],
+    ['UTC', '2026-12-31T01:00:00.000Z', '2027-01-02T01:00:00.000Z', '17:30', 3, '2027-01-03T17:30:00.000Z', '2027-01-05T17:30:00.000Z'],
+    ['America/New_York', '2027-03-13T14:00:00.000Z', '2027-03-15T13:00:00.000Z', '03:30', 1, '2027-03-14T07:30:00.000Z', '2027-03-16T07:30:00.000Z'],
+    ['America/New_York', '2027-11-06T13:00:00.000Z', '2027-11-08T14:00:00.000Z', '02:30', 1, '2027-11-07T07:30:00.000Z', '2027-11-09T07:30:00.000Z'],
+    ['UTC', '2026-10-18T01:00:00.000Z', '2026-10-20T01:00:00.000Z', null, undefined, null, null],
+    ['Asia/Jakarta', '2026-10-17T18:00:00.000Z', '2026-10-19T18:00:00.000Z', null, 0, null, null],
+  ])('preserves recurring deadline on successive local dates in %s (%s, %s, %s)', async (timezone, start, next, due_time, due_day_offset, firstDue, due) => {
+    const ruleId = randomUUID();
+    await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},'Deadline regression','DAILY',2,${start},${timezone},${start},true,0,${JSON.stringify({ title: 'Deadline regression', workflow_id: ids.workflow, due_time, due_day_offset })}::jsonb,${ids.user})`;
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).resolves.toBe('generated');
+    const [rule] = await sql`SELECT next_run_at FROM recurrence_rules WHERE id=${ruleId}`;
+    expect(new Date(rule.next_run_at).toISOString()).toBe(next);
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(next) })).resolves.toBe('generated');
+    const tasks = await sql`SELECT start_at,due_at FROM tasks WHERE recurrence_rule_id=${ruleId} ORDER BY start_at`;
+    expect(tasks).toHaveLength(2);
+    expect(new Date(tasks[1].start_at).toISOString()).toBe(next);
+    expect(tasks[1].due_at ? new Date(tasks[1].due_at).toISOString() : null).toBe(due);
+    expect(tasks[0].due_at ? new Date(tasks[0].due_at).toISOString() : null).toBe(firstDue);
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(next) })).resolves.toBe('noop');
+    expect((await sql`SELECT id FROM tasks WHERE recurrence_rule_id=${ruleId}`).length).toBe(2);
+  });
+
+  it.each(['24:00', '17:60', '', 17, null])('generates legacy malformed due_time %s without a deadline, preserving history and idempotency', async (due_time) => {
+    const ruleId = randomUUID();
+    const start = '2026-10-18T09:00:00.000Z';
+    await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},'Legacy deadline','DAILY',1,${start},'UTC',${start},true,0,${JSON.stringify({ title: 'Legacy deadline', workflow_id: ids.workflow, due_time })}::jsonb,${ids.user})`;
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).resolves.toBe('generated');
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).resolves.toBe('noop');
+    const rows = await sql`SELECT t.due_at,h.event_type,h.metadata->>'scheduled_for' AS scheduled_for FROM tasks t JOIN task_history h ON h.task_id=t.id WHERE t.recurrence_rule_id=${ruleId}`;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ due_at: null, event_type: 'RECURRING_GENERATED', scheduled_for: start });
+    expect((await sql`SELECT COUNT(*)::int AS count FROM recurrence_occurrences WHERE recurrence_rule_id=${ruleId}`)[0].count).toBe(1);
+  });
+
+  it.each([
+    [{ due_time: '24:00', due_day_offset: 0 }],
+    [{ due_time: '17:30', due_day_offset: null }],
+    [{ due_time: '17:30', due_day_offset: -1 }],
+    [{ due_time: '17:30', due_day_offset: '1' }],
+  ])('rejects strict snapshot deadline %j and rolls back task, history, ledger, and progress', async (deadline) => {
+    const ruleId = randomUUID();
+    const start = '2026-10-18T09:00:00.000Z';
+    await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},'Strict deadline','DAILY',1,${start},'UTC',${start},true,0,${JSON.stringify({ title: 'Strict deadline', workflow_id: ids.workflow, ...deadline })}::jsonb,${ids.user})`;
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).rejects.toThrow('VALIDATION_ERROR');
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).rejects.toThrow('VALIDATION_ERROR');
+    const [rule] = await sql`SELECT generated_count,next_run_at FROM recurrence_rules WHERE id=${ruleId}`;
+    expect(rule.generated_count).toBe(0);
+    expect(new Date(rule.next_run_at).toISOString()).toBe(start);
+    expect((await sql`SELECT COUNT(*)::int AS count FROM tasks WHERE recurrence_rule_id=${ruleId}`)[0].count).toBe(0);
+    expect((await sql`SELECT COUNT(*)::int AS count FROM recurrence_occurrences WHERE recurrence_rule_id=${ruleId}`)[0].count).toBe(0);
+    expect((await sql`SELECT COUNT(*)::int AS count FROM task_history h JOIN tasks t ON t.id=h.task_id WHERE t.recurrence_rule_id=${ruleId}`)[0].count).toBe(0);
+    expect((await sql`SELECT COUNT(*)::int AS count FROM outbox_events WHERE aggregate_id=${ruleId}`)[0].count).toBe(0);
+  });
+
   it('uses the template status after canonical workflow validation', async () => {
     const statusRule = randomUUID();
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${statusRule},${ids.workspace},'Status','DAILY',1,'2026-08-29T09:00:00.000Z','UTC','2026-08-30T09:30:00.000Z',true,1,${JSON.stringify({ title: 'Status task', workflow_id: ids.workflow, status_id: ids.nonInitialStatus, assignee_ids: [ids.assignee], primary_assignee_id: ids.assignee })}::jsonb,${ids.user})`;
@@ -71,7 +127,8 @@ describe('recurrence generation integration', () => {
   it('rethrows unrelated unique violations', async () => {
     const duplicateKeyRule = randomUUID();
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${duplicateKeyRule},${ids.workspace},'Duplicate key','DAILY',1,'2026-08-29T09:00:00.000Z','UTC','2026-08-30T09:45:00.000Z',true,1,${JSON.stringify({ title: 'Duplicate key', workflow_id: ids.workflow, assignee_ids: [ids.assignee], primary_assignee_id: ids.assignee })}::jsonb,${ids.user})`;
-    await sql`INSERT INTO tasks(workspace_id,task_key,title,workflow_id,status_id,creator_id) VALUES(${ids.workspace},'TASK-5','Reserved key',${ids.workflow},${ids.status},${ids.user})`;
+    const [{ key }] = await sql<{ key: string }[]>`SELECT 'TASK-' || (COUNT(*) + 2)::text AS key FROM tasks WHERE workspace_id=${ids.workspace}`;
+    await sql`INSERT INTO tasks(workspace_id,task_key,title,workflow_id,status_id,creator_id) VALUES(${ids.workspace},${key},'Reserved key',${ids.workflow},${ids.status},${ids.user})`;
     await expect(generateDueOccurrence({ sql, recurrenceRuleId: duplicateKeyRule, now: new Date('2026-08-30T09:45:00.000Z') })).rejects.toMatchObject({ code: '23505' });
     await sql`DELETE FROM tasks WHERE title='Reserved key'`;
   });
