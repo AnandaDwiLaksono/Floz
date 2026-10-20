@@ -1,4 +1,5 @@
-import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
+import { ArgumentsHost, Catch, ConflictException, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
+import postgres from 'postgres';
 import type { Response } from 'express';
 
 const messages: Record<string, string> = {
@@ -15,6 +16,7 @@ const messages: Record<string, string> = {
   INVALID_TRANSITION: 'The requested status change is not allowed.',
   VERSION_CONFLICT: 'Resource modified by another user.',
   DUPLICATE_EMAIL: 'An account with this email already exists.',
+  DUPLICATE_RESOURCE: 'Resource already exists.',
   LAST_ACTIVE_ADMIN: 'At least one active admin is required.',
   ACTIVE_TEAM_MANAGER: 'Active team managers must remain active managers.',
   INVALID_MANAGER: 'Team manager must be an active manager or admin.',
@@ -55,6 +57,7 @@ const unprocessableCodes = new Set([
 @Catch()
 export class ErrorFilter implements ExceptionFilter {
   catch(error: unknown, host: ArgumentsHost) {
+    if (error instanceof postgres.PostgresError && error.code === '23505' && error.constraint_name === 'teams_workspace_id_name_unique') error = new ConflictException('DUPLICATE_RESOURCE');
     const res = host.switchToHttp().getResponse<Response>();
 
     const rawStatus =
