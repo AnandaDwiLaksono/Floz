@@ -3,6 +3,27 @@ import { dispatchOutboxBatch } from '../src/outbox-dispatcher.js';
 import { buildDueSoonWakeupJobId } from '../src/queues.js';
 
 describe('notification outbox handlers and wake-up scheduling', () => {
+  it.each(['missing handler', 'foreign workspace', 'foreign task', 'missing event identity', 'invalid recipients'])('retries assignment without dispatching: %s', async (failure) => {
+    const payload = { workspaceId: 'ws-1', taskId: 'task-1', addedAssigneeIds: ['user-1'], eventId: 'evt-1' };
+    const row = { id: 'event-1', workspace_id: 'ws-1', aggregate_id: 'task-1', event_type: 'task.assigned', payload: { ...payload,
+      ...(failure === 'foreign workspace' ? { workspaceId: 'ws-2' } : {}),
+      ...(failure === 'foreign task' ? { taskId: 'task-2' } : {}),
+      ...(failure === 'missing event identity' ? { eventId: '' } : {}),
+      ...(failure === 'invalid recipients' ? { addedAssigneeIds: [null] } : {})
+    }, available_at: new Date(), attempt_count: 1, claimed_by: 'owner', claimed_until: new Date() };
+    const handler = vi.fn(async () => {});
+    const markDispatched = vi.fn(async () => true);
+    const markRetry = vi.fn(async () => true);
+    const onError = vi.fn();
+    expect(await dispatchOutboxBatch({ db: {} as import('postgres').Sql, queue: { add: vi.fn() }, claim: async () => [row], markDispatched, markRetry, onError,
+      createAssignmentNotifications: failure === 'missing handler' ? undefined : handler
+    })).toBe(0);
+    expect(handler).not.toHaveBeenCalled();
+    expect(markDispatched).not.toHaveBeenCalled();
+    expect(markRetry).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledWith(expect.any(Error), row.id);
+  });
+
   it('handles task.assigned by delegating to createAssignmentNotifications in transaction', async () => {
     const row = {
       id: 'event-1',

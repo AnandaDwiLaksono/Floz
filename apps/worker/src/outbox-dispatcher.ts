@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import type { Queue } from 'bullmq';
-import { createPhase10Notification } from '@floz/database';
+import { createPhase10Notification, type createAssignmentNotifications } from '@floz/database';
 import { buildWakeupJobId } from './queues.js';
 
 type Db = Sql | TransactionSql;
@@ -22,7 +22,8 @@ export async function dispatchOutboxBatch(input: {
   claim: Claim;
   markDispatched: MarkDispatched;
   markRetry: MarkRetry;
-  createAssignmentNotifications?: (tx: Db, payload: Record<string, unknown>) => Promise<void>;
+  createAssignmentNotifications?: (tx: Db, payload: Parameters<typeof createAssignmentNotifications>[1]) => Promise<void>;
+  onError?: (error: unknown, eventId: string) => void;
 }) {
   const now = input.now ?? new Date();
   const claimToken = input.claimToken ?? randomUUID();
@@ -31,15 +32,16 @@ export async function dispatchOutboxBatch(input: {
   for (const row of rows) {
     try {
       if (row.event_type === 'task.assigned') {
-        if (input.createAssignmentNotifications) {
-          // ponytail: assuming pg transaction provided in handler or db supports transaction
-          if ('transaction' in input.db && typeof input.db.transaction === 'function') {
-            await input.db.transaction(async (tx: Db) => {
-              await input.createAssignmentNotifications!(tx, row.payload);
-            });
-          } else {
-             await input.createAssignmentNotifications(input.db, row.payload);
-          }
+        if (!input.createAssignmentNotifications) throw new Error('Assignment notification handler is required');
+        const { workspaceId, taskId, addedAssigneeIds, eventId } = row.payload;
+        if (workspaceId !== row.workspace_id || taskId !== row.aggregate_id || typeof workspaceId !== 'string' || typeof taskId !== 'string' || typeof eventId !== 'string' || !eventId || !Array.isArray(addedAssigneeIds) || !addedAssigneeIds.every((id): id is string => typeof id === 'string')) throw new Error('Invalid assignment notification payload');
+        const payload = { workspaceId, taskId, addedAssigneeIds, eventId };
+        if ('transaction' in input.db && typeof input.db.transaction === 'function') {
+          await input.db.transaction(async (tx: Db) => {
+            await input.createAssignmentNotifications!(tx, payload);
+          });
+        } else {
+          await input.createAssignmentNotifications(input.db, payload);
         }
       } else if (row.event_type === 'task.due_changed') {
         if (input.notificationQueue && row.payload.dueAt) {
@@ -130,7 +132,8 @@ export async function dispatchOutboxBatch(input: {
       }
       
       if (await input.markDispatched(input.db, { id: row.id, claimToken, now })) dispatched++;
-    } catch {
+    } catch (error) {
+      input.onError?.(error, row.id);
       await input.markRetry(input.db, { id: row.id, claimToken, now, availableAt: new Date(now.getTime() + (input.retryDelayMs ?? 5000)) });
     }
   }

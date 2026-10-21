@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Worker } from 'bullmq';
 import { parseWorkerEnv } from '@floz/config';
-import { claimOutboxBatch, createDatabase, markOutboxDispatched, markOutboxRetry } from '@floz/database';
+import { claimOutboxBatch, createAssignmentNotifications, createDatabase, markOutboxDispatched, markOutboxRetry } from '@floz/database';
 import { createLogger, sanitizeError } from '@floz/observability';
 import { dispatchOutboxBatch } from './outbox-dispatcher.js';
 import { createRecurrenceWorker, createNotificationDueSoonWorker } from './recurrence-worker.js';
@@ -62,12 +62,18 @@ export async function startWorkerRuntime(deps: WorkerRuntimeDeps = {}) {
       })();
   const dispatcherFactory = deps.startDispatcher ?? ((value: Closeable) => {
     if (!databaseUrl) throw new Error('DATABASE_URL is required');
-    const { sql } = createDatabase(databaseUrl);
+    const { db, sql } = createDatabase(databaseUrl);
     const claimToken = randomUUID();
     const loop = controlledLoop(async (signal) => {
       while (!signal.aborted) {
         await heartbeat.progress?.(true);
-        await dispatchOutboxBatch({ db: sql, queue: value as never, claimToken, claim: claimOutboxBatch, markDispatched: markOutboxDispatched, markRetry: markOutboxRetry }).catch((error: unknown) => logger.error({ err: sanitizeError(error), event: 'outbox.dispatch.failed' }, 'outbox dispatch failed'));
+        await dispatchOutboxBatch({
+          db: sql, queue: value as never, claimToken, claim: claimOutboxBatch, markDispatched: markOutboxDispatched, markRetry: markOutboxRetry,
+          createAssignmentNotifications: async (_sql, payload) => {
+            await db.transaction(async (tx) => { await createAssignmentNotifications(tx, payload); });
+          },
+          onError: (error, eventId) => logger.error({ err: sanitizeError(error), event: 'outbox.event.failed', entityId: eventId }, 'outbox event failed')
+        }).catch((error: unknown) => logger.error({ err: sanitizeError(error), event: 'outbox.dispatch.failed' }, 'outbox dispatch failed'));
         await heartbeat.progress?.(false);
         await delay(1000, undefined, { signal }).catch(() => undefined);
       }
