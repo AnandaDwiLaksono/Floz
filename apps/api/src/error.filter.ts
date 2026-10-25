@@ -1,5 +1,4 @@
 import { ArgumentsHost, Catch, ConflictException, ExceptionFilter, HttpException, HttpStatus } from '@nestjs/common';
-import postgres from 'postgres';
 import type { Response } from 'express';
 
 const messages: Record<string, string> = {
@@ -57,7 +56,7 @@ const unprocessableCodes = new Set([
 @Catch()
 export class ErrorFilter implements ExceptionFilter {
   catch(error: unknown, host: ArgumentsHost) {
-    if (error instanceof postgres.PostgresError && error.code === '23505' && error.constraint_name === 'teams_workspace_id_name_unique') error = new ConflictException('DUPLICATE_RESOURCE');
+    if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'PostgresError' && 'code' in error && error.code === '23505' && 'constraint_name' in error && error.constraint_name === 'teams_workspace_id_name_unique') error = new ConflictException('DUPLICATE_RESOURCE');
     const res = host.switchToHttp().getResponse<Response>();
 
     const rawStatus =
