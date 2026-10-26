@@ -171,16 +171,11 @@ export class InvitationService {
       if (!inv) throw new NotFoundException('INVITATION_NOT_FOUND');
       if (inv.status === 'REVOKED') throw new BadRequestException('INVITATION_REVOKED');
       if (inv.status === 'ACCEPTED') throw new BadRequestException('INVITATION_ALREADY_USED');
+      if (inv.status !== 'PENDING') throw new BadRequestException('INVITATION_NOT_PENDING');
       if (new Date(inv.expiresAt) < new Date()) throw new BadRequestException('INVITATION_EXPIRED');
       if (inv.email.toLowerCase() !== user.email.toLowerCase()) throw new ForbiddenException('INVITATION_EMAIL_MISMATCH');
 
-      // Add or update workspace membership
-      await sql`
-        INSERT INTO workspace_memberships (workspace_id, user_id, role_id, status)
-        VALUES (${inv.workspaceId}, ${user.id}, ${inv.roleId}, 'ACTIVE')
-        ON CONFLICT (workspace_id, user_id)
-        DO UPDATE SET role_id = ${inv.roleId}, status = 'ACTIVE', updated_at = NOW()
-      `;
+      await this.floz.acquireMembership(sql, inv.workspaceId, user.id, inv.roleId, { invitationId: inv.id });
 
       await sql`
         UPDATE workspace_invitations
@@ -192,11 +187,16 @@ export class InvitationService {
     });
   }
 
-  async declineInvitation(rawToken: string) {
+  async declineInvitation(rawToken: string, currentUserId: string) {
     const tokenHash = this.hashToken(rawToken);
-    const inv = (await this.sql<{ id: string }[]>`SELECT id FROM workspace_invitations WHERE token_hash = ${tokenHash} AND status = 'PENDING' LIMIT 1`)[0];
+    const inv = (await this.sql<{ id: string }[]>`
+      UPDATE workspace_invitations i
+      SET status = 'DECLINED', declined_at = NOW(), updated_at = NOW()
+      WHERE i.token_hash = ${tokenHash} AND i.status = 'PENDING' AND i.expires_at > NOW()
+        AND EXISTS (SELECT 1 FROM users u WHERE u.id = ${currentUserId} AND lower(u.email) = lower(i.email))
+      RETURNING i.id
+    `)[0];
     if (!inv) throw new NotFoundException('INVITATION_NOT_FOUND');
-    await this.sql`UPDATE workspace_invitations SET status = 'DECLINED', declined_at = NOW(), updated_at = NOW() WHERE id = ${inv.id}`;
     return { success: true };
   }
 }

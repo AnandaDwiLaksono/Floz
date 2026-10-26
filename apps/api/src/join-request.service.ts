@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthService } from './auth';
+import { FlozService } from './floz.service';
 import type { TransactionSql } from 'postgres';
 
 export interface JoinRequestRow {
@@ -17,7 +18,10 @@ export interface JoinRequestRow {
 
 @Injectable()
 export class JoinRequestService {
-  constructor(@Inject(AuthService) private readonly authService: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly authService: AuthService,
+    @Inject(FlozService) private readonly floz: FlozService
+  ) {}
 
   private get sql() { return this.authService.database.sql; }
 
@@ -87,12 +91,7 @@ export class JoinRequestService {
       const memberRoleId = (await sql<{ id: string }[]>`SELECT id FROM roles WHERE code = 'MEMBER' LIMIT 1`)[0]?.id;
       if (!memberRoleId) throw new BadRequestException('MEMBER role not found');
 
-      await sql`
-        INSERT INTO workspace_memberships (workspace_id, user_id, role_id, status)
-        VALUES (${workspaceId}, ${req.userId}, ${memberRoleId}, 'ACTIVE')
-        ON CONFLICT (workspace_id, user_id)
-        DO UPDATE SET role_id = ${memberRoleId}, status = 'ACTIVE', updated_at = NOW()
-      `;
+      await this.floz.acquireMembership(sql, workspaceId, req.userId, memberRoleId, { adminUserId });
 
       await sql`
         UPDATE workspace_join_requests

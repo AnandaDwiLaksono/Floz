@@ -86,6 +86,16 @@ describe('apiFetch client', () => {
     ]);
   });
 
+  it('preserves recipient decline success and maps non-recipient 404 without retry', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({ data: { success: true } }) } as Response)
+      .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({ error: { code: 'NOT_FOUND', message: 'Resource not found.', details: [] } }) } as Response);
+    await expect(api.invitations.decline('recipient-token')).resolves.toEqual({ data: { success: true } });
+    await expect(api.invitations.decline('other-token')).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND', message: 'Resource not found.' });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy).toHaveBeenLastCalledWith(expect.stringContaining('/api/v1/workspace-invitations/decline'), expect.objectContaining({ method: 'POST', credentials: 'include', body: JSON.stringify({ token: 'other-token' }) }));
+  });
+
   it('maps network errors to ApiError exception details', async () => {
     const mockErrResponse = {
       ok: false,

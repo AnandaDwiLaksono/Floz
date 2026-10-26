@@ -17,6 +17,7 @@ const messages: Record<string, string> = {
   DUPLICATE_EMAIL: 'An account with this email already exists.',
   DUPLICATE_RESOURCE: 'Resource already exists.',
   LAST_ACTIVE_ADMIN: 'At least one active admin is required.',
+  ALREADY_MEMBER: 'Workspace membership already exists.',
   ACTIVE_TEAM_MANAGER: 'Active team managers must remain active managers.',
   INVALID_MANAGER: 'Team manager must be an active manager or admin.',
   TEAM_ARCHIVED: 'Archived teams cannot accept members.',

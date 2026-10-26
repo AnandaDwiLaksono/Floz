@@ -272,7 +272,7 @@ export class FlozController {
     const user = await this.current(req);
     if (!user) throw new UnauthorizedException('UNAUTHENTICATED');
     if (!body.token) throw new BadRequestException('VALIDATION_ERROR');
-    const result = await this.invitationService.declineInvitation(body.token);
+    const result = await this.invitationService.declineInvitation(body.token, user.id);
     return ok(result);
   }
 
@@ -453,9 +453,9 @@ export class FlozController {
   @Get('workspaces/:workspaceId/users')
   async lookupUser(@Req() req: Request, @Param('workspaceId') id: string, @Query('email') email: string) { await this.admin(req, id); if (!email?.trim()) throw new BadRequestException('VALIDATION_ERROR'); const user = await this.floz.userByEmail(email.trim()); if (!user) throw new NotFoundException('NOT_FOUND'); return ok(this.publicUser(user)); }
   @Post('workspaces/:workspaceId/members')
-  async addMember(@Req() req: Request, @Param('workspaceId') id: string, @Body() body: AddMemberDto) { await this.admin(req, id); if (!body.user_id || !body.role) throw new BadRequestException('VALIDATION_ERROR'); const member = await this.floz.addMember(id, { userId: body.user_id, role: body.role, status: body.status ?? 'INVITED' }); return ok(this.publicMember(member)); }
+  async addMember(@Req() req: Request, @Param('workspaceId') id: string, @Body() body: AddMemberDto) { const { user } = await this.admin(req, id); if (!body.user_id || !body.role) throw new BadRequestException('VALIDATION_ERROR'); const member = await this.floz.addMember(id, { userId: body.user_id, role: body.role, status: body.status ?? 'INVITED' }, user.id); return ok(this.publicMember(member)); }
   @Patch('workspaces/:workspaceId/members/:userId')
-  async patchMember(@Req() req: Request, @Param('workspaceId') id: string, @Param('userId') userId: string, @Body() body: PatchMemberDto) { await this.admin(req, id); if (body.role === undefined && body.status === undefined) throw new BadRequestException('VALIDATION_ERROR'); const member = await this.floz.updateMember(id, userId, body); return ok(this.publicMember(member)); }
+  async patchMember(@Req() req: Request, @Param('workspaceId') id: string, @Param('userId') userId: string, @Body() body: PatchMemberDto) { const { user } = await this.admin(req, id); if (body.role === undefined && body.status === undefined) throw new BadRequestException('VALIDATION_ERROR'); const member = await this.floz.updateMember(id, userId, body, user.id); return ok(this.publicMember(member)); }
   @Get('workspaces/:workspaceId/teams')
   async teams(@Req() req: Request, @Param('workspaceId') id: string) { await this.member(req, id); return ok(await this.floz.listTeams(id)); }
   @Post('workspaces/:workspaceId/teams')
