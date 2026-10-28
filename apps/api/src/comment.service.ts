@@ -2,6 +2,8 @@ import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundEx
 import { AuthService } from './auth';
 import type { CreateCommentDto, CommentQueryDto } from './comment.dto';
 import type { Sql, TransactionSql } from 'postgres';
+import { taskVisibilitySql } from '@floz/database';
+import { authorizeTaskTx } from './task-core';
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -51,18 +53,10 @@ export class CommentService {
   }
 
   private async checkTaskAccess(sqlClient: Sql | TransactionSql, workspaceId: string, taskId: string, userId: string): Promise<{ exists: boolean; hasAccess: boolean }> {
-    const task = (await sqlClient<{ id: string; team_id: string | null }[]>`
-      SELECT id, team_id FROM tasks WHERE id = ${taskId} AND workspace_id = ${workspaceId} AND deleted_at IS NULL
-    `)[0];
+    const task = (await sqlClient<{ id: string }[]>`SELECT id FROM tasks WHERE id=${taskId} AND workspace_id=${workspaceId} AND deleted_at IS NULL`)[0];
     if (!task) return { exists: false, hasAccess: false };
-
-    if (task.team_id) {
-      const isMember = (await sqlClient<{ user_id: string }[]>`SELECT user_id FROM team_memberships WHERE team_id = ${task.team_id} AND user_id = ${userId} AND left_at IS NULL`)[0];
-      const isManager = (await sqlClient<{ id: string }[]>`SELECT id FROM teams WHERE id = ${task.team_id} AND manager_user_id = ${userId} AND is_active = true`)[0];
-      const isAdmin = (await sqlClient<{ user_id: string }[]>`SELECT m.user_id FROM workspace_memberships m JOIN roles r ON r.id = m.role_id WHERE m.workspace_id = ${workspaceId} AND m.user_id = ${userId} AND r.code = 'ADMIN'`)[0];
-      if (!isMember && !isManager && !isAdmin) return { exists: true, hasAccess: false };
-    }
-    return { exists: true, hasAccess: true };
+    const visible = (await sqlClient<{ id: string }[]>`SELECT t.id FROM tasks t WHERE t.id=${taskId} AND ${taskVisibilitySql(sqlClient, workspaceId, userId)}`)[0];
+    return { exists: true, hasAccess: Boolean(visible) };
   }
 
   async create(workspaceId: string, actorId: string, taskId: string, input: CreateCommentDto) {
@@ -82,8 +76,9 @@ export class CommentService {
 
     return this.authService.database.sql.begin(async (sqlTx: TransactionSql) => {
       const taskCheck = await this.checkTaskAccess(sqlTx, workspaceId, taskId, actorId);
-      if (!taskCheck.exists) throw new NotFoundException('NOT_FOUND');
-      if (!taskCheck.hasAccess) throw new ForbiddenException('FORBIDDEN');
+      if (!taskCheck.exists || !taskCheck.hasAccess) throw new NotFoundException('NOT_FOUND');
+      const task = await authorizeTaskTx(sqlTx, workspaceId, actorId, taskId, 'view');
+      if (task.role !== 'ADMIN' && task.team_id && !task.team_active) throw new ForbiddenException('FORBIDDEN');
 
       for (const targetUserId of uniqueMentionIds) {
         const targetMembership = (await sqlTx<{ user_id: string; status: string; is_active: boolean }[]>`
@@ -144,7 +139,7 @@ export class CommentService {
 
     const taskCheck = await this.checkTaskAccess(this.sql, workspaceId, taskId, actorId);
     if (!taskCheck.exists) throw new NotFoundException('NOT_FOUND');
-    if (!taskCheck.hasAccess) throw new ForbiddenException('FORBIDDEN');
+    if (!taskCheck.hasAccess) throw new NotFoundException('NOT_FOUND');
 
     const limit = Math.min(Math.max(Number(query.limit) || 50, 1), 100);
     const cursor = query.cursor ? this.decodeCursor(query.cursor) : null;
@@ -199,25 +194,16 @@ export class CommentService {
   async delete(workspaceId: string, actorId: string, role: string, taskId: string, commentId: string) {
     if (!uuidPattern.test(taskId) || !uuidPattern.test(commentId)) throw new BadRequestException('VALIDATION_ERROR');
 
-    const taskCheck = await this.checkTaskAccess(this.sql, workspaceId, taskId, actorId);
-    if (!taskCheck.exists) throw new NotFoundException('NOT_FOUND');
-    if (!taskCheck.hasAccess) throw new ForbiddenException('FORBIDDEN');
-
-    const comment = (await this.sql<{ id: string; author_id: string; deleted_at: Date | null }[]>`
-      SELECT id, author_id, deleted_at FROM comments WHERE id = ${commentId} AND workspace_id = ${workspaceId} AND task_id = ${taskId}
-    `)[0];
-
-    if (!comment) throw new NotFoundException('NOT_FOUND');
-
-    const isAuthor = comment.author_id === actorId;
-    const isAdmin = role === 'ADMIN';
-    if (!isAuthor && !isAdmin) throw new ForbiddenException('FORBIDDEN');
-
-    if (comment.deleted_at === null) {
-      await this.sql`
-        UPDATE comments SET deleted_at = NOW(), updated_at = NOW() WHERE id = ${commentId}
-      `;
-    }
+    return this.sql.begin(async (sqlTx: TransactionSql) => {
+      const task = await authorizeTaskTx(sqlTx, workspaceId, actorId, taskId, 'view');
+      if (task.role !== 'ADMIN' && task.team_id && !task.team_active) throw new ForbiddenException('FORBIDDEN');
+      const comment = (await sqlTx<{ id: string; author_id: string; deleted_at: Date | null }[]>`
+        SELECT id, author_id, deleted_at FROM comments WHERE id=${commentId} AND workspace_id=${workspaceId} AND task_id=${taskId} FOR UPDATE
+      `)[0];
+      if (!comment) throw new NotFoundException('NOT_FOUND');
+      if (comment.author_id !== actorId && role !== 'ADMIN') throw new ForbiddenException('FORBIDDEN');
+      if (comment.deleted_at === null) await sqlTx`UPDATE comments SET deleted_at=NOW(), updated_at=NOW() WHERE id=${commentId}`;
+    });
   }
 
   public formatComment(row: CommentRow, mentions: MentionRow[]) {

@@ -71,6 +71,7 @@ describe('Phase 13.2 API contract remediation', () => {
     const fieldRole = (await sql`INSERT INTO roles(code,name) VALUES('FIELD_WORKER','Field Worker') ON CONFLICT(code) DO UPDATE SET name=EXCLUDED.name RETURNING id`)[0].id;
     await sql`UPDATE workspace_memberships SET role_id=${fieldRole} WHERE workspace_id=${workspaceId} AND user_id=${userId}`;
     try {
+      await sql`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${created.body.data.id},${userId},${userId})`;
       const denied = await request(app.getHttpServer()).post(`${url}/assignments`).set('Cookie', cookie).send({ version: 1, assignees: [] }).expect(403);
       expect(denied.body.error.code).toBe('FORBIDDEN');
     } finally { await sql`UPDATE workspace_memberships SET role_id=${roleId} WHERE workspace_id=${workspaceId} AND user_id=${userId}`; }

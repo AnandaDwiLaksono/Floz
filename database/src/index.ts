@@ -56,6 +56,7 @@ export function createDatabase(url: string, options?: CreateDatabaseOptions) {
 export * from './schema.js';
 export * from './outbox.js';
 export * from './task-core.js';
+export * from './task-authorization.js';
 export * from './notification-core.js';
 export * from './reporting-core.js';
 export * from './my-work.js';

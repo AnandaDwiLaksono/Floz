@@ -104,9 +104,10 @@ async function fixture(app: INestApplication): Promise<Fixture> {
   }
   const statusId = String(status[0].id);
 
-  // General task (team_id is null) accessible by all workspace members
+  // Workspace task: creator, assigned manager, and admin have access under R03.
   const task = await db`INSERT INTO tasks (workspace_id, task_key, title, workflow_id, status_id, creator_id) VALUES (${workspaceId}, 'TSK-1', 'General Task 1', ${workflowId}, ${statusId}, ${memberId}) RETURNING id`;
   const taskId = String(task[0].id);
+  await db`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${taskId},${managerId},${adminId})`;
 
   // Restricted task (assigned to Team Alpha) accessible by Admin, Manager, and Member (not Field Worker)
   const restrictedTask = await db`INSERT INTO tasks (workspace_id, task_key, title, workflow_id, status_id, creator_id, team_id) VALUES (${workspaceId}, 'TSK-2', 'Restricted Task 2', ${workflowId}, ${statusId}, ${adminId}, ${teamId}) RETURNING id`;
@@ -312,7 +313,7 @@ describe('Phase 10 Task 4 — Task Comments & Mentions API', () => {
       .post(`/api/v1/workspaces/${fix.workspaceId}/tasks/${fix.restrictedTaskId}/comments`)
       .set('Cookie', fix.memberCookie)
       .send({ content: 'Should be forbidden' })
-      .expect(403);
+      .expect(404);
   });
 
   it('rejects mention target without task access with 422 INVALID_MENTION_TARGET', async () => {
@@ -408,6 +409,9 @@ describe('Phase 10 Task 4 — Task Comments & Mentions API', () => {
   });
 
   it('enforces soft-delete authorization (author or admin) and idempotent repeated DELETE', async () => {
+    const { sql: assignedDb } = createDatabase(databaseUrl);
+    await assignedDb`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${fix.taskId},${fix.fieldWorkerId},${fix.adminId})`;
+    await assignedDb.end();
     const c = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${fix.workspaceId}/tasks/${fix.taskId}/comments`)
       .set('Cookie', fix.memberCookie)

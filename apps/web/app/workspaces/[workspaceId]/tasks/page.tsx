@@ -123,8 +123,17 @@ export default function TasksPage() {
   const [assigneeList, setAssigneeList] = useState<{ user_id: string; is_primary: boolean }[]>([]);
 
   const currentRole = useMemo(() => {
-    return !workspaceResolving && activeWorkspace?.id === workspaceId ? activeWorkspace.role : undefined;
+    return activeWorkspace?.id === workspaceId ? activeWorkspace.role : undefined;
   }, [activeWorkspace, workspaceId, workspaceResolving]);
+  const canCreate = currentRole === 'ADMIN' || currentRole === 'MANAGER' || currentRole === 'MEMBER';
+  const managedTeam = teams.find((team) => team.id === selectedTask?.team_id);
+  const activeTask = !selectedTask?.team_id || managedTeam?.isActive === true;
+  const creator = !!user?.id && selectedTask?.creator_id === user.id;
+  const managed = !!user?.id && !!managedTeam && managedTeam.manager_user_id === user.id;
+  const assigned = !!user?.id && !!selectedTask?.assignees.some((assignee) => assignee.user_id === user.id);
+  const canEdit = !!selectedTask && (currentRole === 'ADMIN' || activeTask && (currentRole === 'MANAGER' && (managed || creator) || currentRole === 'MEMBER' && creator));
+  const canStatus = !!selectedTask && (currentRole === 'ADMIN' || activeTask && (currentRole === 'MANAGER' && (managed || creator || assigned) || currentRole === 'MEMBER' && (creator || assigned) || currentRole === 'FIELD_WORKER' && assigned));
+  const canDelete = !!selectedTask && (currentRole === 'ADMIN' || activeTask && currentRole === 'MANAGER' && managed);
 
   // Load static metadata (workflows, teams, members)
   useEffect(() => {
@@ -249,14 +258,14 @@ export default function TasksPage() {
   }, [createTimezone, workspaceTimezone]);
 
   useEffect(() => {
-    if (create === '1') {
+    if (create === '1' && canCreate) {
       setCreateValidationError(null);
       setIsCreateOpen(true);
       setCreateStartAt(prefillStart);
       setCreateDueAt(prefillDue);
       setCreateTimezone(workspaceTimezone);
     }
-  }, [create, prefillStart, prefillDue, workspaceTimezone]);
+  }, [create, prefillStart, prefillDue, workspaceTimezone, canCreate]);
 
   useEffect(() => {
     if (!selectedTaskId) return;
@@ -352,6 +361,7 @@ export default function TasksPage() {
   // Mutations - Create
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canCreate) return;
     setCreateValidationError(null);
     try {
       const assignees = createAssignees;
@@ -429,7 +439,7 @@ export default function TasksPage() {
   // Mutations - Edit (Patch)
   const handleUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedTask) return;
+    if (!selectedTask || !canEdit) return;
     setConflictError(null);
     setEditValidationError(null);
 
@@ -462,7 +472,7 @@ export default function TasksPage() {
 
   // Mutations - Status Change
   const handleTransition = async (statusId: string) => {
-    if (!selectedTask) return;
+    if (!selectedTask || !canStatus) return;
     try {
       await api.tasks.transition(workspaceId, selectedTask.id, {
         version: selectedTask.version,
@@ -481,7 +491,7 @@ export default function TasksPage() {
 
   // Mutations - Assign Replacement
   const handleAssignReplace = async () => {
-    if (!selectedTask) return;
+    if (!selectedTask || !canEdit) return;
     try {
       const res = await api.tasks.assign(workspaceId, selectedTask.id, {
         version: selectedTask.version,
@@ -501,7 +511,7 @@ export default function TasksPage() {
 
   // Mutations - Soft Delete
   const handleDelete = async () => {
-    if (!selectedTask) return;
+    if (!selectedTask || !canDelete) return;
     if (!confirm('Hapus atau arsipkan tugas ini?')) return;
     try {
       await api.tasks.delete(workspaceId, selectedTask.id, selectedTask.version);
@@ -530,7 +540,7 @@ export default function TasksPage() {
           <h2 className="text-2xl font-semibold tracking-tight">Tugas</h2>
           <p className="mt-1 text-sm text-muted-foreground">Atur pekerjaan tim, tenggat, dan penanggung jawab dalam satu tempat.</p>
         </div>
-        <button
+        {canCreate && <button
           ref={createTriggerRef}
           type="button"
           onClick={() => { setCreateValidationError(null); setIsCreateOpen(true); }}
@@ -538,7 +548,7 @@ export default function TasksPage() {
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
           <span>Buat tugas</span>
-        </button>
+        </button>}
       </header>
 
       <nav aria-label="Kelompok tugas" className="flex gap-1 border-b border-border">
@@ -610,7 +620,7 @@ export default function TasksPage() {
       )}
 
       {/* CREATE TASK MODAL */}
-      {isCreateOpen && (
+      {isCreateOpen && canCreate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
           <div className="fixed inset-0 bg-black/50" onClick={() => setIsCreateOpen(false)} />
           <div ref={createDialogRef} role="dialog" aria-modal="true" aria-labelledby="create-task-title" className="relative w-full max-w-lg bg-surface border border-border p-6 rounded-lg shadow-xl overflow-y-auto max-h-[90vh]">
@@ -852,14 +862,14 @@ export default function TasksPage() {
               </div>
             )}
 
-            {!isEditMode ? (
+            {!isEditMode || !canEdit ? (
               <div className="space-y-6">
                 <header className="space-y-4 border-b border-border pb-5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0"><p className="text-xs font-semibold text-primary">{selectedTask.task_key} · Versi {selectedTask.version}</p><h3 className="mt-1 break-words text-xl font-semibold">{selectedTask.title}</h3></div>
                     <div className="flex shrink-0 items-center gap-1">
-                      <button onClick={() => setIsEditMode(true)} className="min-h-11 rounded-md border border-border px-3 text-sm font-medium hover:bg-surface-subtle">Ubah</button>
-                      {(currentRole === 'ADMIN' || currentRole === 'MANAGER') && <button type="button" aria-label={`Hapus tugas ${selectedTask.title}`} onClick={handleDelete} className="grid min-h-11 min-w-11 place-items-center rounded-md text-muted-foreground hover:bg-danger/10 hover:text-danger"><Trash2 className="h-4 w-4" aria-hidden="true" /></button>}
+                      {canEdit && <button onClick={() => setIsEditMode(true)} className="min-h-11 rounded-md border border-border px-3 text-sm font-medium hover:bg-surface-subtle">Ubah</button>}
+                      {canDelete && <button type="button" aria-label={`Hapus tugas ${selectedTask.title}`} onClick={handleDelete} className="grid min-h-11 min-w-11 place-items-center rounded-md text-muted-foreground hover:bg-danger/10 hover:text-danger"><Trash2 className="h-4 w-4" aria-hidden="true" /></button>}
                       <button type="button" aria-label="Tutup detail tugas" onClick={handleCloseDetail} className="grid min-h-11 min-w-11 place-items-center rounded-md text-muted-foreground hover:bg-surface-subtle hover:text-foreground"><X className="h-5 w-5" aria-hidden="true" /></button>
                     </div>
                   </div>
@@ -876,13 +886,13 @@ export default function TasksPage() {
                 <section><h4 className="mb-2 text-sm font-semibold">Deskripsi</h4><div className="min-h-16 whitespace-pre-wrap rounded-md border border-border bg-surface-subtle p-3 text-sm">{selectedTask.description || 'Belum ada deskripsi.'}</div></section>
 
                 {/* Transitions */}
-                <section className="space-y-2 border-t border-border pt-4">
+                {canStatus && <section className="space-y-2 border-t border-border pt-4">
                   <h4 className="text-sm font-semibold">Ubah status</h4>
                   <div className="flex flex-wrap gap-2">
                     {availableTransitions.map((t) => <button key={t.to_status_id} type="button" onClick={() => handleTransition(t.to_status_id)} className="min-h-11 rounded-md border border-border px-3 text-sm font-medium hover:bg-surface-subtle">{formatTransitionLabel(t.name)}</button>)}
                     {availableTransitions.length === 0 && <span className="text-sm text-muted-foreground">Tidak ada perubahan status tersedia.</span>}
                   </div>
-                </section>
+                </section>}
 
                 {/* Assignees */}
                 <section className="space-y-3 border-t border-border pt-4">
@@ -896,7 +906,7 @@ export default function TasksPage() {
                       return (
                         <div key={m.user_id} className="flex items-center justify-between text-sm">
                           <span>{m.full_name || m.user_id}</span>
-                          <div className="flex items-center space-x-2">
+                          {canEdit && <div className="flex items-center space-x-2">
                             <input
                               type="checkbox"
                               checked={!!cur}
@@ -924,14 +934,14 @@ export default function TasksPage() {
                                 {cur.is_primary ? 'Utama' : 'Jadikan utama'}
                               </button>
                             )}
-                          </div>
+                          </div>}
                         </div>
                       );
                     })}
                   </div>
-                  <button type="button" onClick={handleAssignReplace} className="min-h-11 w-full rounded-md bg-primary px-3 text-sm font-semibold text-primary-foreground hover:bg-primary-hover">
+                  {canEdit && <button type="button" onClick={handleAssignReplace} className="min-h-11 w-full rounded-md bg-primary px-3 text-sm font-semibold text-primary-foreground hover:bg-primary-hover">
                     Simpan penanggung jawab
-                  </button>
+                  </button>}
                 </section>
 
                 {/* Task Comments & Mentions Section */}

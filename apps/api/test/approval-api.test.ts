@@ -110,6 +110,7 @@ async function fixture(app: INestApplication): Promise<Fixture> {
 
   const task = await db`INSERT INTO tasks (workspace_id, task_key, title, workflow_id, status_id, creator_id) VALUES (${workspaceId}, 'TSK-1', 'Linked Task 1', ${workflowId}, ${statusId}, ${memberId}) RETURNING id`;
   const taskId = String(task[0].id);
+  await db`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${taskId},${managerId},${adminId})`;
 
   await db.end();
 
@@ -397,7 +398,7 @@ describe('Phase 10 Task 2 — Approval Creation, List & Detail API', () => {
 
   it('keeps approval readable but suppresses linked task projection after requester loses team access', async () => {
     const { sql: db } = createDatabase(databaseUrl);
-    await db`UPDATE tasks SET team_id = ${fix.team1Id} WHERE id = ${fix.taskId}`;
+    await db`UPDATE tasks SET team_id = ${fix.team1Id},creator_id=${fix.adminId} WHERE id = ${fix.taskId}`;
     const created = await request(app.getHttpServer())
       .post(`/api/v1/workspaces/${fix.workspaceId}/approval-requests`)
       .set('Cookie', fix.memberCookie)

@@ -1,8 +1,10 @@
-import { BadRequestException, ConflictException, Injectable, Inject, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Inject, NotFoundException } from '@nestjs/common';
 import type { Sql, TransactionSql } from 'postgres';
 import { resolveFirstOccurrence, resolveNextOccurrence, resolveNextOccurrenceAfterUpdate, resolveOccurrenceDueAt, resolveSnapshotDueAt, validateExecutableRecurrence } from '@floz/domain';
 import { AuthService } from './auth';
-import { createTaskAssigneesTx, createTaskRecordTx, validateTaskTemplateReferences, writeTaskHistoryTx } from './task-core';
+import { authorizeTaskCreateTx, authorizeTaskTx, createTaskAssigneesTx, createTaskRecordTx, validateTaskAssignmentTx, validateTaskTemplateReferences, writeTaskHistoryTx } from './task-core';
+import type { TaskAssigneeInput } from './task-core';
+import type { TaskRole } from '@floz/database';
 import { enqueueWakeupIntentTx } from './outbox.service';
 import type { CreateRecurringTaskDto, RecurrenceRuleQueryDto, UpdateRecurrenceRuleDto } from './recurrence.dto';
 
@@ -33,14 +35,68 @@ export class RecurrenceService {
   private schedule(row: RuleRow) { return { frequency: row.frequency, intervalValue: row.interval_value, timezone: row.timezone, startAt: new Date(row.start_at), endAt: row.end_at, occurrenceLimit: row.occurrence_limit, anchorDay: row.anchor_day, generatedCount: row.generated_count }; }
   private async getRule(sql: SqlClient, workspaceId: string, id: string, forUpdate = false) { const row = (await sql<RuleRow[]>`SELECT * FROM recurrence_rules WHERE id=${id} AND workspace_id=${workspaceId}${forUpdate ? sql` FOR UPDATE` : sql``}`)[0]; if (!row) throw new NotFoundException('NOT_FOUND'); return row; }
   private async getTask(sql: SqlClient, workspaceId: string, id: string) { const row = (await sql<TaskRow[]>`SELECT t.*,s.code AS status_code,s.name AS status_name,s.category AS status_category,s.is_active AS status_is_active FROM tasks t JOIN task_statuses s ON s.id=t.status_id WHERE t.id=${id} AND t.workspace_id=${workspaceId} AND t.deleted_at IS NULL`)[0]; if (!row) throw new NotFoundException('NOT_FOUND'); const assignees = await sql<{ user_id: string; is_primary: boolean; full_name: string }[]>`SELECT ta.user_id,ta.is_primary,u.name AS full_name FROM task_assignees ta JOIN users u ON u.id=ta.user_id WHERE ta.task_id=${id} ORDER BY ta.is_primary DESC,u.name`; return task(row, assignees); }
-  private async validateAssignees(sql: SqlClient, workspaceId: string, ids: string[]) { for (const id of ids) if (!(await sql`SELECT user_id FROM workspace_memberships WHERE workspace_id=${workspaceId} AND user_id=${id} AND status='ACTIVE'`)[0]) throw new BadRequestException('CROSS_WORKSPACE_REFERENCE'); }
+  private assignees(input: { assignee_ids?: string[]; primary_assignee_id?: string | null }): TaskAssigneeInput[] {
+    if (input.primary_assignee_id && !input.assignee_ids?.includes(input.primary_assignee_id)) throw new BadRequestException('CROSS_WORKSPACE_REFERENCE');
+    return (input.assignee_ids ?? []).map((user_id) => ({ user_id, is_primary: user_id === input.primary_assignee_id }));
+  }
+  private visibility(sql: SqlClient, workspaceId: string, actorId: string) {
+    return sql`EXISTS (
+      SELECT 1 FROM workspace_memberships wm JOIN roles role ON role.id=wm.role_id JOIN users u ON u.id=wm.user_id
+      JOIN workspaces w ON w.id=wm.workspace_id
+      WHERE wm.workspace_id=${workspaceId} AND wm.user_id=${actorId} AND wm.status='ACTIVE' AND u.is_active AND w.is_active
+        AND (role.code='ADMIN' OR
+          (role.code='FIELD_WORKER' AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(r.template_snapshot->'assignee_ids','[]'::jsonb)) a WHERE a.value=${actorId})) OR
+          (role.code IN ('MANAGER','MEMBER') AND (r.created_by=${actorId} OR
+            EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(r.template_snapshot->'assignee_ids','[]'::jsonb)) a WHERE a.value=${actorId}) OR
+            EXISTS (SELECT 1 FROM teams team WHERE team.id=(r.template_snapshot->>'team_id')::uuid AND team.workspace_id=${workspaceId}
+              AND ((role.code='MANAGER' AND team.manager_user_id=${actorId}) OR
+                EXISTS (SELECT 1 FROM team_memberships tm WHERE tm.team_id=team.id AND tm.user_id=${actorId} AND tm.left_at IS NULL)))
+          ))))`;
+  }
+  private async visibleRule(sql: SqlClient, workspaceId: string, actorId: string, id: string, forUpdate = false) {
+    const row = (await sql<RuleRow[]>`SELECT r.* FROM recurrence_rules r WHERE r.id=${id} AND r.workspace_id=${workspaceId} AND ${this.visibility(sql, workspaceId, actorId)}${forUpdate ? sql` FOR UPDATE OF r` : sql``}`)[0];
+    if (!row) throw new NotFoundException('NOT_FOUND');
+    return row;
+  }
+  private async authorizeRuleMutation(sql: TransactionSql, workspaceId: string, actorId: string, current: RuleRow, input?: UpdateRecurrenceRuleDto) {
+    const original = current.template_snapshot as unknown as CreateRecurringTaskDto;
+    const role = (await sql<{ code: TaskRole }[]>`SELECT r.code FROM workspace_memberships wm JOIN roles r ON r.id=wm.role_id WHERE wm.workspace_id=${workspaceId} AND wm.user_id=${actorId} AND wm.status='ACTIVE'`)[0]?.code;
+    if (!role) throw new NotFoundException('NOT_FOUND');
+    if (role !== 'ADMIN') {
+      const managed = role === 'MANAGER' && original.team_id && (await sql`SELECT id FROM teams WHERE id=${original.team_id} AND workspace_id=${workspaceId} AND manager_user_id=${actorId}`)[0];
+      if (current.created_by !== actorId && !managed) throw new ForbiddenException('FORBIDDEN');
+      if (original.team_id) {
+        const activeTeam = (await sql`SELECT id FROM teams WHERE id=${original.team_id} AND workspace_id=${workspaceId} AND is_active`)[0];
+        if (!activeTeam) throw new ForbiddenException('FORBIDDEN');
+        const inTeam = managed || (await sql`SELECT id FROM team_memberships WHERE team_id=${original.team_id} AND user_id=${actorId} AND left_at IS NULL`)[0];
+        if (!inTeam) throw new ForbiddenException('FORBIDDEN');
+      }
+    }
+    const teamId = input?.team_id === undefined ? original.team_id ?? null : input.team_id;
+    const assignees = this.assignees({ assignee_ids: input?.assignee_ids ?? original.assignee_ids, primary_assignee_id: input?.primary_assignee_id === undefined ? original.primary_assignee_id : input.primary_assignee_id });
+    if (input) {
+      const template = { ...original, ...Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)), team_id: teamId };
+      if (current.created_by !== actorId) await authorizeTaskCreateTx(sql, workspaceId, current.created_by, template, assignees);
+      if (role !== 'ADMIN') await authorizeTaskCreateTx(sql, workspaceId, actorId, template, assignees);
+    }
+    await validateTaskAssignmentTx(sql, workspaceId, actorId, role, teamId, assignees);
+    await validateTaskTemplateReferences(sql, workspaceId, { ...original, ...input, team_id: teamId });
+  }
   async create(workspaceId: string, actorId: string, idempotencyKey: string | undefined, input: CreateRecurringTaskDto) {
     if (!idempotencyKey) throw new BadRequestException('IDEMPOTENCY_KEY_REQUIRED');
     return this.sql.begin(async (sql: TransactionSql) => {
+      const assignees = this.assignees(input);
+      await authorizeTaskCreateTx(sql, workspaceId, actorId, { title: input.title, description: input.description ?? null, workflow_id: input.workflow_id, status_id: input.status_id, priority: input.priority, team_id: input.team_id, start_at: input.start_at }, assignees);
       const fp = fingerprint(input);
+      await sql`SELECT pg_advisory_xact_lock(hashtext(${workspaceId}))`;
       const existing = (await sql<IdempotencyRow[]>`SELECT request_fingerprint,recurrence_rule_id,first_occurrence_task_id FROM recurrence_idempotency_keys WHERE workspace_id=${workspaceId} AND idempotency_key=${idempotencyKey}`)[0];
       if (existing?.request_fingerprint && existing.request_fingerprint !== fp) throw new ConflictException('IDEMPOTENCY_REUSE');
-      if (existing?.recurrence_rule_id && existing.first_occurrence_task_id) return { ...rule(await this.getRule(sql, workspaceId, existing.recurrence_rule_id)), first_occurrence: await this.getTask(sql, workspaceId, existing.first_occurrence_task_id) };
+      if (existing?.recurrence_rule_id && existing.first_occurrence_task_id) {
+        await authorizeTaskTx(sql, workspaceId, actorId, existing.first_occurrence_task_id, 'view');
+        await this.visibleRule(sql, workspaceId, actorId, existing.recurrence_rule_id);
+        return { ...rule(await this.getRule(sql, workspaceId, existing.recurrence_rule_id)), first_occurrence: await this.getTask(sql, workspaceId, existing.first_occurrence_task_id) };
+      }
+
       let firstAt: Date;
       let nextRunAt: Date | null;
       let dueAt: string | null;
@@ -50,7 +106,7 @@ export class RecurrenceService {
         dueAt = resolveOccurrenceDueAt(firstAt, input.due_time, input.timezone, input.due_day_offset);
         nextRunAt = resolveNextOccurrence({ frequency: input.frequency, intervalValue: input.interval_value, timezone: input.timezone, startAt: new Date(input.start_at), endAt: input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit ?? null, generatedCount: 1, latestGeneratedScheduledFor: firstAt });
       } catch (error) { rethrowRecurrenceValidation(error); }
-      await this.validateAssignees(sql, workspaceId, input.assignee_ids ?? []);
+      // Initial task creation and assignment were authorized before idempotency lookup.
       const workflow = await validateTaskTemplateReferences(sql, workspaceId, { title: input.title, description: input.description ?? null, workflow_id: input.workflow_id, status_id: input.status_id, priority: input.priority, team_id: input.team_id, start_at: firstAt.toISOString(), due_at: null });
       const created = (await sql<{ id: string }[]>`INSERT INTO recurrence_rules(workspace_id,name,frequency,interval_value,start_at,end_at,occurrence_limit,timezone,next_run_at,is_active,generated_count,rule_config,template_snapshot,created_by) VALUES(${workspaceId},${input.name},${input.frequency},${input.interval_value},${input.start_at},${input.end_at ?? null},${input.occurrence_limit ?? null},${input.timezone},${nextRunAt?.toISOString() ?? null},true,1,${JSON.stringify({})}::jsonb,${JSON.stringify(input)}::jsonb,${actorId}) RETURNING id`)[0];
       const taskRow = await createTaskRecordTx(sql, workspaceId, actorId, { title: input.title, description: input.description ?? null, priority: input.priority, workflow_id: workflow.workflow_id, status_id: workflow.status_id, team_id: input.team_id, start_at: firstAt.toISOString(), due_at: dueAt }, workflow);
@@ -64,35 +120,33 @@ export class RecurrenceService {
       return { ...rule(await this.getRule(sql, workspaceId, created.id)), first_occurrence: await this.getTask(sql, workspaceId, taskRow.id) };
     });
   }
-  async list(workspaceId: string, query: RecurrenceRuleQueryDto) {
+  async list(workspaceId: string, actorId: string, query: RecurrenceRuleQueryDto) {
     const activeValue = query.active as boolean | string | undefined;
     const active = activeValue === 'true' ? true : activeValue === 'false' ? false : activeValue;
     const limit = Math.min(Math.max(query.limit === undefined ? 50 : Number(query.limit), 1), 100);
     const cursor = query.cursor ? decodeCursor(query.cursor) : undefined;
     if (query.team_id && !(await this.sql`SELECT id FROM teams WHERE id=${query.team_id} AND workspace_id=${workspaceId}`)[0]) throw new BadRequestException('TEAM_SCOPE_MISMATCH');
-    if (query.assignee_id) await this.validateAssignees(this.sql, workspaceId, [query.assignee_id]);
-    const rows = await this.sql<RuleRow[]>`SELECT * FROM recurrence_rules WHERE workspace_id=${workspaceId}${active === undefined ? this.sql`` : this.sql` AND is_active=${active}`}${query.team_id ? this.sql` AND template_snapshot->>'team_id'=${query.team_id}` : this.sql``}${query.assignee_id ? this.sql` AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(template_snapshot->'assignee_ids') assignee_id WHERE assignee_id=${query.assignee_id})` : this.sql``}${cursor ? this.sql` AND (created_at,id) < (${cursor.created_at},${cursor.id})` : this.sql``} ORDER BY created_at DESC,id DESC LIMIT ${limit + 1}`;
+    if (query.assignee_id && !(await this.sql`SELECT id FROM workspace_memberships WHERE workspace_id=${workspaceId} AND user_id=${query.assignee_id} AND status='ACTIVE'`)[0]) throw new BadRequestException('CROSS_WORKSPACE_REFERENCE');
+    const rows = await this.sql<RuleRow[]>`SELECT r.* FROM recurrence_rules r WHERE r.workspace_id=${workspaceId} AND ${this.visibility(this.sql, workspaceId, actorId)}${active === undefined ? this.sql`` : this.sql` AND r.is_active=${active}`}${query.team_id ? this.sql` AND r.template_snapshot->>'team_id'=${query.team_id}` : this.sql``}${query.assignee_id ? this.sql` AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(r.template_snapshot->'assignee_ids') assignee_id WHERE assignee_id=${query.assignee_id})` : this.sql``}${cursor ? this.sql` AND (r.created_at,r.id) < (${cursor.created_at},${cursor.id})` : this.sql``} ORDER BY r.created_at DESC,r.id DESC LIMIT ${limit + 1}`;
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit);
     return { data: page.map(rule), meta: { pagination: { limit, next_cursor: hasMore && page.length ? encodeCursor(page[page.length - 1]) : null, has_more: hasMore } } };
   }
-  async get(workspaceId: string, id: string) { return rule(await this.getRule(this.sql, workspaceId, id)); }
-  async update(workspaceId: string, id: string, input: UpdateRecurrenceRuleDto) {
+  async get(workspaceId: string, actorId: string, id: string) { return rule(await this.visibleRule(this.sql, workspaceId, actorId, id)); }
+  async update(workspaceId: string, actorId: string, id: string, input: UpdateRecurrenceRuleDto) {
     return this.sql.begin(async (sql: TransactionSql) => {
-      const current = await this.getRule(sql, workspaceId, id, true);
-       if (input.assignee_ids || input.primary_assignee_id) await this.validateAssignees(sql, workspaceId, [...(input.assignee_ids ?? []), ...(input.primary_assignee_id ? [input.primary_assignee_id] : [])]);
+      const current = await this.visibleRule(sql, workspaceId, actorId, id, true);
+       await this.authorizeRuleMutation(sql, workspaceId, actorId, current, input);
        if (input.team_id && !(await sql`SELECT id FROM teams WHERE id=${input.team_id} AND workspace_id=${workspaceId}`)[0]) throw new BadRequestException('TEAM_SCOPE_MISMATCH');
        const targetTeamId = input.team_id !== undefined ? input.team_id : (current.template_snapshot as Record<string, unknown>)?.team_id as string | null | undefined;
        const targetWorkflowId = input.workflow_id !== undefined ? input.workflow_id : (current.template_snapshot as Record<string, unknown>)?.workflow_id as string | undefined;
        const targetStatusId = input.status_id !== undefined ? input.status_id : (current.template_snapshot as Record<string, unknown>)?.status_id as string | undefined;
-       if (input.workflow_id !== undefined || input.status_id !== undefined || input.team_id !== undefined) {
-         await validateTaskTemplateReferences(sql, workspaceId, {
+       await validateTaskTemplateReferences(sql, workspaceId, {
            workflow_id: targetWorkflowId,
            status_id: targetStatusId,
            team_id: targetTeamId,
            title: 'validation'
          });
-       }
        const latest = (await sql<{ scheduled_for: Date }[]>`SELECT scheduled_for FROM recurrence_occurrences WHERE recurrence_rule_id=${id} ORDER BY scheduled_for DESC LIMIT 1`)[0]?.scheduled_for ?? current.start_at;
        const changed = input.frequency || input.interval_value || input.timezone || input.start_at || input.end_at !== undefined || input.occurrence_limit !== undefined;
        const schedule = { ...this.schedule(current), frequency: (input.frequency ?? current.frequency) as 'DAILY' | 'WEEKLY' | 'MONTHLY', intervalValue: input.interval_value ?? current.interval_value, timezone: input.timezone ?? current.timezone, startAt: new Date(input.start_at ?? current.start_at), endAt: input.end_at === undefined ? current.end_at : input.end_at ? new Date(input.end_at) : null, occurrenceLimit: input.occurrence_limit === undefined ? current.occurrence_limit : input.occurrence_limit };
@@ -111,5 +165,5 @@ export class RecurrenceService {
        return rule(await this.getRule(sql, workspaceId, id));
     });
   }
-  async stop(workspaceId: string, id: string) { return this.sql.begin(async (sql: TransactionSql) => { const updated = (await sql<{ id: string }[]>`UPDATE recurrence_rules SET is_active=false,next_run_at=NULL,updated_at=NOW() WHERE id=${id} AND workspace_id=${workspaceId} RETURNING id`)[0]; if (!updated) throw new NotFoundException('NOT_FOUND'); await sql`DELETE FROM outbox_events WHERE aggregate_id=${id} AND aggregate_type='recurrence_rule' AND event_type='RECURRENCE_WAKEUP' AND status='PENDING'`; return rule(await this.getRule(sql, workspaceId, id)); }); }
+  async stop(workspaceId: string, actorId: string, id: string) { return this.sql.begin(async (sql: TransactionSql) => { const current = await this.visibleRule(sql, workspaceId, actorId, id, true); await this.authorizeRuleMutation(sql, workspaceId, actorId, current); await sql`UPDATE recurrence_rules SET is_active=false,next_run_at=NULL,updated_at=NOW() WHERE id=${id} AND workspace_id=${workspaceId}`; await sql`DELETE FROM outbox_events WHERE aggregate_id=${id} AND aggregate_type='recurrence_rule' AND event_type='RECURRENCE_WAKEUP' AND status='PENDING'`; return rule(await this.getRule(sql, workspaceId, id)); }); }
 }

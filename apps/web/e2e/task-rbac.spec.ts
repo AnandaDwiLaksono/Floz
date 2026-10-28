@@ -1,0 +1,60 @@
+import { test, expect } from '@playwright/test';
+import { createDatabase, accounts, sessions, users, verifications } from '@floz/database';
+import { betterAuth } from 'better-auth';
+import { drizzleAdapter } from 'better-auth/adapters/drizzle';
+import { randomUUID } from 'node:crypto';
+import { assertQaDatabase } from '../e2e-environment';
+import { formatTransitionLabel } from '../lib/i18n-labels';
+
+const databaseUrl = assertQaDatabase();
+const api = process.env.PLAYWRIGHT_API_URL!;
+
+test('R03 assigned Field Worker executes status without detail, assignment or creation rights', async ({ page, request }, testInfo) => {
+  const { sql, db } = createDatabase(databaseUrl);
+  const auth = betterAuth({ secret: process.env.BETTER_AUTH_SECRET!, baseURL: process.env.BETTER_AUTH_URL!, database: drizzleAdapter(db as never, { provider: 'pg', schema: { user: users, account: accounts, session: sessions, verification: verifications } }), emailAndPassword: { enabled: true }, advanced: { database: { generateId: 'uuid' } } });
+  const password = randomUUID();
+  const headers = { Origin: process.env.PLAYWRIGHT_TEST_BASE_URL! };
+  try {
+    const admin = (await auth.api.signUpEmail({ body: { email: `r03-admin-${randomUUID()}@example.com`, password, name: 'R03 Admin' } })).user;
+    const worker = (await auth.api.signUpEmail({ body: { email: `r03-worker-${randomUUID()}@example.com`, password, name: 'R03 Worker' } })).user;
+    await sql`UPDATE users SET email_verified=true WHERE id IN (${admin.id},${worker.id})`;
+    for (const code of ['ADMIN', 'MANAGER', 'MEMBER', 'FIELD_WORKER']) await sql`INSERT INTO roles(code,name) VALUES(${code},${code}) ON CONFLICT(code) DO NOTHING`;
+    expect((await request.post(`${api}/auth/login`, { data: { email: admin.email, password }, headers: { Origin: process.env.PLAYWRIGHT_TEST_BASE_URL! } })).status()).toBe(200);
+    const response = await request.post(`${api}/workspaces`, { headers, data: { name: 'R03 UI' } });
+    expect(response.status(), await response.text()).toBe(201);
+    const wid = (await response.json()).data.id as string;
+    const role = (await sql`SELECT id FROM roles WHERE code='FIELD_WORKER'`)[0].id;
+    await sql`INSERT INTO workspace_memberships(workspace_id,user_id,role_id,status) VALUES(${wid},${worker.id},${role},'ACTIVE')`;
+    const assigned = await request.post(`${api}/workspaces/${wid}/tasks`, { headers, data: { title: 'R03 assigned execution', assignees: [{ user_id: worker.id }] } });
+    expect(assigned.status()).toBe(201);
+    const task = (await assigned.json()).data;
+    expect((await request.post(`${api}/workspaces/${wid}/tasks`, { headers, data: { title: 'R03 hidden task' } })).status()).toBe(201);
+    await page.goto('/login');
+    await page.getByLabel('Email').fill(worker.email);
+    await page.getByLabel('Kata sandi').fill(password);
+    await page.getByRole('button', { name: 'Masuk', exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/workspaces/${wid}/tasks`));
+    await expect(page.getByRole('button', { name: 'Buka tugas R03 assigned execution', exact: true })).toBeVisible();
+    await expect(page.getByText('R03 hidden task', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Buat tugas baru', exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Buka tugas R03 assigned execution', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole('button', { name: 'Ubah', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Simpan penanggung jawab', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Hapus', exact: true })).toHaveCount(0);
+    const status = await sql`SELECT s.id,s.name FROM workflow_transitions wt JOIN task_statuses s ON s.id=wt.to_status_id WHERE wt.workflow_id=${task.workflow_id} AND wt.from_status_id=${task.status_id} AND s.category='ACTIVE' LIMIT 1`;
+    expect(status).toHaveLength(1);
+    const transition = page.waitForResponse(r => r.url().endsWith(`/tasks/${task.id}/transitions`) && r.request().method() === 'POST');
+    await dialog.getByRole('button', { name: formatTransitionLabel(status[0].name), exact: true }).click();
+    expect((await transition).status()).toBe(201);
+    await expect.poll(async () => (await sql`SELECT status_id FROM tasks WHERE id=${task.id}`)[0].status_id).toBe(status[0].id);
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Buka tugas R03 assigned execution', exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: 'Buka tugas R03 assigned execution', exact: true }).click();
+    await expect(page.getByRole('dialog')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath('r03-worker-mobile.png'), fullPage: true });
+  } finally { await sql.end(); }
+});

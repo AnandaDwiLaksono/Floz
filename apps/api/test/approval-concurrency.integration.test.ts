@@ -96,6 +96,7 @@ async function fixture(app: INestApplication): Promise<Fixture> {
 
   const task = await db`INSERT INTO tasks (workspace_id, task_key, title, workflow_id, status_id, creator_id) VALUES (${workspaceId}, 'TSK-1', 'Linked Task 1', ${workflowId}, ${statusId}, ${memberId}) RETURNING id`;
   const taskId = String(task[0].id);
+  await db`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${taskId},${managerId},${adminId})`;
 
   await db.end();
 

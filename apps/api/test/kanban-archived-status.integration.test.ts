@@ -153,7 +153,7 @@ describe('Read Projections, Kanban & Recurrence Compatibility (Task 8)', () => {
 
     const kanbanRes = await request(f.app.getHttpServer())
       .get(`${base}/kanban`)
-      .set('Cookie', f.memberCookie)
+      .set('Cookie', f.adminCookie)
       .expect(200);
 
     const columns = kanbanRes.body.data.columns;

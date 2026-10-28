@@ -5,7 +5,7 @@ import { AuthService } from './auth.js';
 import { AuthRateLimitGuard } from './auth-rate-limit.guard.js';
 import { FlozService } from './floz.service.js';
 import { TaskService, AssignTaskDto, type CalendarQueryDto, CreateTaskDto, type KanbanQueryDto, type TaskQueryDto, TransitionTaskDto, UpdateTaskDto } from './task.service.js';
-import type { TaskRole } from './task.policy.js';
+
 import { RecurrenceService } from './recurrence.service.js';
 import { CreateRecurringTaskDto, RecurrenceRuleQueryDto, UpdateRecurrenceRuleDto, validateCreateRecurringTask, validateRecurrenceRuleQuery, validateUpdateRecurrenceRule } from './recurrence.dto.js';
 import { ApprovalService } from './approval.service.js';
@@ -590,40 +590,40 @@ export class FlozController {
     return ok(await this.workflowService.replaceTransitions(wid, workflowId, body));
   }
   @Get('workspaces/:workspaceId/kanban')
-  async kanban(@Req() req: Request, @Param('workspaceId') wid: string) { await this.member(req, wid); return ok(await this.tasks.kanban(wid, req.query as KanbanQueryDto)); }
+  async kanban(@Req() req: Request, @Param('workspaceId') wid: string) { const ctx = await this.member(req, wid); return ok(await this.tasks.kanban(wid, ctx.user.id, req.query as KanbanQueryDto)); }
   @Get('workspaces/:workspaceId/calendar/tasks')
-  async calendar(@Req() req: Request, @Param('workspaceId') wid: string) { await this.member(req, wid); return this.tasks.calendar(wid, req.query as CalendarQueryDto); }
+  async calendar(@Req() req: Request, @Param('workspaceId') wid: string) { const ctx = await this.member(req, wid); return this.tasks.calendar(wid, ctx.user.id, req.query as CalendarQueryDto); }
   @Get('workspaces/:workspaceId/tasks')
-  async listTasks(@Req() req: Request, @Param('workspaceId') wid: string) { await this.member(req, wid); const result = await this.tasks.list(wid, req.query as TaskQueryDto); return { data: result.rows, meta: { pagination: { limit: result.limit, next_cursor: result.nextCursor, has_more: result.hasMore } } }; }
+  async listTasks(@Req() req: Request, @Param('workspaceId') wid: string) { const ctx = await this.member(req, wid); const result = await this.tasks.list(wid, ctx.user.id, req.query as TaskQueryDto); return { data: result.rows, meta: { pagination: { limit: result.limit, next_cursor: result.nextCursor, has_more: result.hasMore } } }; }
   @Post('workspaces/:workspaceId/tasks')
-  async createTask(@Req() req: Request, @Param('workspaceId') wid: string, @ValidatedBody(CreateTaskDto) body: CreateTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.create(wid, ctx.user.id, ctx.membership.role as TaskRole, body)); }
+  async createTask(@Req() req: Request, @Param('workspaceId') wid: string, @ValidatedBody(CreateTaskDto) body: CreateTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.create(wid, ctx.user.id, body)); }
   @Get('workspaces/:workspaceId/tasks/:taskId')
-  async task(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { await this.member(req, wid); return ok(await this.tasks.detail(wid, tid)); }
+  async task(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { const ctx = await this.member(req, wid); return ok(await this.tasks.detail(wid, ctx.user.id, tid)); }
   @Patch('workspaces/:workspaceId/tasks/:taskId')
-  async updateTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(UpdateTaskDto) body: UpdateTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.update(wid, ctx.user.id, ctx.membership.role as TaskRole, tid, body)); }
+  async updateTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(UpdateTaskDto) body: UpdateTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.update(wid, ctx.user.id, tid, body)); }
   @Post('workspaces/:workspaceId/tasks/:taskId/assignments')
-  async assignTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(AssignTaskDto) body: AssignTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.assign(wid, ctx.user.id, ctx.membership.role as TaskRole, tid, body)); }
+  async assignTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(AssignTaskDto) body: AssignTaskDto) { const ctx = await this.member(req, wid); return ok(await this.tasks.assign(wid, ctx.user.id, tid, body)); }
   @Delete('workspaces/:workspaceId/tasks/:taskId')
   @HttpCode(204)
-  async deleteTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { const ctx = await this.member(req, wid); await this.tasks.remove(wid, ctx.membership.role as TaskRole, tid, Number(req.query.version)); }
+  async deleteTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { const ctx = await this.member(req, wid); await this.tasks.remove(wid, ctx.user.id, tid, Number(req.query.version)); }
   @Get('workspaces/:workspaceId/tasks/:taskId/available-transitions')
-  async availableTransitions(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { await this.member(req, wid); return ok(await this.tasks.transitions(wid, tid)); }
+  async availableTransitions(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { const ctx = await this.member(req, wid); return ok(await this.tasks.transitions(wid, ctx.user.id, tid)); }
   @Post('workspaces/:workspaceId/tasks/:taskId/transitions')
-  async transitionTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(TransitionTaskDto) body: TransitionTaskDto) { const ctx = await this.member(req, wid); const task = await this.tasks.transition(wid, ctx.user.id, ctx.membership.role as TaskRole, tid, body); return { task, transition: { to_status_id: body.to_status_id } }; }
+  async transitionTask(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string, @ValidatedBody(TransitionTaskDto) body: TransitionTaskDto) { const ctx = await this.member(req, wid); const task = await this.tasks.transition(wid, ctx.user.id, tid, body); return { task, transition: { to_status_id: body.to_status_id } }; }
   @Get('workspaces/:workspaceId/tasks/:taskId/history')
-  async taskHistory(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { await this.member(req, wid); return { data: await this.tasks.history(wid, tid), meta: { pagination: { limit: 50, next_cursor: null, has_more: false } } }; }
+  async taskHistory(@Req() req: Request, @Param('workspaceId') wid: string, @Param('taskId') tid: string) { const ctx = await this.member(req, wid); return { data: await this.tasks.history(wid, ctx.user.id, tid), meta: { pagination: { limit: 50, next_cursor: null, has_more: false } } }; }
 
   @Post('workspaces/:workspaceId/recurring-tasks')
   async createRecurringTask(@Req() req: Request, @Param('workspaceId') wid: string, @ValidatedBody(CreateRecurringTaskDto) body: CreateRecurringTaskDto) { const ctx = await this.member(req, wid); try { validateCreateRecurringTask(body); } catch { throw new BadRequestException('VALIDATION_ERROR'); } return ok(await this.recurrence.create(wid, ctx.user.id, req.header('Idempotency-Key'), body)); }
   @Get('workspaces/:workspaceId/recurrence-rules')
-  async listRecurrenceRules(@Req() req: Request, @Param('workspaceId') wid: string, @Query() query: RecurrenceRuleQueryDto) { await this.member(req, wid); try { validateRecurrenceRuleQuery(query); } catch { throw new BadRequestException('VALIDATION_ERROR'); } return this.recurrence.list(wid, query); }
+  async listRecurrenceRules(@Req() req: Request, @Param('workspaceId') wid: string, @Query() query: RecurrenceRuleQueryDto) { const ctx = await this.member(req, wid); try { validateRecurrenceRuleQuery(query); } catch { throw new BadRequestException('VALIDATION_ERROR'); } return this.recurrence.list(wid, ctx.user.id, query); }
   @Get('workspaces/:workspaceId/recurrence-rules/:id')
-  async recurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string) { await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); return ok(await this.recurrence.get(wid, id)); }
+  async recurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string) { const ctx = await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); return ok(await this.recurrence.get(wid, ctx.user.id, id)); }
   @Patch('workspaces/:workspaceId/recurrence-rules/:id')
-  async updateRecurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string, @ValidatedBody(UpdateRecurrenceRuleDto) body: UpdateRecurrenceRuleDto) { await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); try { validateUpdateRecurrenceRule(body); } catch { throw new BadRequestException('VALIDATION_ERROR'); } return ok(await this.recurrence.update(wid, id, body)); }
+  async updateRecurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string, @ValidatedBody(UpdateRecurrenceRuleDto) body: UpdateRecurrenceRuleDto) { const ctx = await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); try { validateUpdateRecurrenceRule(body); } catch { throw new BadRequestException('VALIDATION_ERROR'); } return ok(await this.recurrence.update(wid, ctx.user.id, id, body)); }
   @Post('workspaces/:workspaceId/recurrence-rules/:id/stop')
   @HttpCode(200)
-  async stopRecurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string) { await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); return ok(await this.recurrence.stop(wid, id)); }
+  async stopRecurrenceRule(@Req() req: Request, @Param('workspaceId') wid: string, @Param('id') id: string) { const ctx = await this.member(req, wid); if (!uuidPattern.test(id)) throw new BadRequestException('VALIDATION_ERROR'); return ok(await this.recurrence.stop(wid, ctx.user.id, id)); }
 
   @Post('workspaces/:workspaceId/approval-requests')
   async createApprovalRequest(@Req() req: Request, @Param('workspaceId') wid: string, @ValidatedBody(CreateApprovalRequestDto) body: CreateApprovalRequestDto) {

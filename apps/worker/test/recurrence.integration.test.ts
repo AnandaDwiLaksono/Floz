@@ -33,12 +33,14 @@ describe('recurrence generation integration', () => {
   };
 
   beforeAll(async () => {
-    const roleCode = `REC_${randomUUID().substring(0, 8)}`;
-    await sql`INSERT INTO roles(id,code,name) VALUES(${ids.role},${roleCode},'Recurrence') ON CONFLICT DO NOTHING`;
+    const roleCode = 'ADMIN';
+    await sql`INSERT INTO roles(id,code,name) VALUES(${ids.role},${roleCode},'Recurrence') ON CONFLICT(code) DO UPDATE SET name=EXCLUDED.name RETURNING id`;
+    ids.role = (await sql<{ id: string }[]>`SELECT id FROM roles WHERE code='ADMIN'`)[0].id;
     await sql`INSERT INTO users(id,email,name) VALUES(${ids.user},${`${ids.user}@example.test`},'Recurrence User'),(${ids.assignee},${`${ids.assignee}@example.test`},'Recurrence Assignee'),(${ids.outsider},${`${ids.outsider}@example.test`},'Outsider')`;
     await sql`INSERT INTO workspaces(id,name,slug,created_by) VALUES(${ids.workspace},'Recurrence',${`recurrence-${ids.workspace}`},${ids.user}),(${ids.otherWorkspace},'Other',${`other-${ids.otherWorkspace}`},${ids.user})`;
     await sql`INSERT INTO workspace_memberships(workspace_id,user_id,role_id) VALUES(${ids.workspace},${ids.user},${ids.role}),(${ids.workspace},${ids.assignee},${ids.role}),(${ids.otherWorkspace},${ids.outsider},${ids.role})`;
     await sql`INSERT INTO teams(id,workspace_id,name) VALUES(${ids.team},${ids.workspace},'Ops'),(${ids.badTeam},${ids.otherWorkspace},'Bad Ops')`;
+    await sql`INSERT INTO team_memberships(team_id,user_id) VALUES(${ids.team},${ids.user}),(${ids.team},${ids.assignee})`;
     await sql`INSERT INTO workflows(id,workspace_id,code,name,is_default,created_by) VALUES(${ids.workflow},${ids.workspace},'REC','Recurrence',false,${ids.user})`;
     await sql`INSERT INTO task_statuses(id,workflow_id,code,name,category,position,is_initial) VALUES(${ids.status},${ids.workflow},'TODO','To do','OPEN',1,true),(${ids.nonInitialStatus},${ids.workflow},'READY','Ready','OPEN',2,false)`;
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES
@@ -106,9 +108,11 @@ describe('recurrence generation integration', () => {
     const ruleId = randomUUID();
     const start = '2026-10-18T09:00:00.000Z';
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},'Strict deadline','DAILY',1,${start},'UTC',${start},true,0,${JSON.stringify({ title: 'Strict deadline', workflow_id: ids.workflow, ...deadline })}::jsonb,${ids.user})`;
-    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).rejects.toThrow('VALIDATION_ERROR');
-    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).rejects.toThrow('VALIDATION_ERROR');
-    const [rule] = await sql`SELECT generated_count,next_run_at FROM recurrence_rules WHERE id=${ruleId}`;
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).resolves.toBe('noop');
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now: new Date(start) })).resolves.toBe('noop');
+    const [rule] = await sql`SELECT generated_count,next_run_at,is_active,rule_config FROM recurrence_rules WHERE id=${ruleId}`;
+    expect(rule.is_active).toBe(false);
+    expect(rule.rule_config.failure.code).toBe('VALIDATION_ERROR');
     expect(rule.generated_count).toBe(0);
     expect(new Date(rule.next_run_at).toISOString()).toBe(start);
     expect((await sql`SELECT COUNT(*)::int AS count FROM tasks WHERE recurrence_rule_id=${ruleId}`)[0].count).toBe(0);
@@ -197,10 +201,59 @@ describe('recurrence generation integration', () => {
     await expect(runReconciliationIteration({ sql, claimSql, now, batchSize: 2 })).resolves.toBe(0);
   });
 
+  it('suspends permanently invalid creator/target/template without advancing occurrence or progress', async () => {
+    const now = new Date('2026-08-30T12:00:00.000Z');
+    for (const [label, snapshot, actor] of [
+      ['creator revoked', { title: 'Revoked creator', workflow_id: ids.workflow }, ids.outsider],
+      ['target revoked', { title: 'Revoked target', workflow_id: ids.workflow, assignee_ids: [ids.outsider] }, ids.user],
+      ['template invalid', { title: 'Invalid template', workflow_id: ids.workflow, team_id: ids.badTeam }, ids.user]
+    ] as const) {
+      const ruleId = randomUUID();
+      await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},${label},'DAILY',1,${now.toISOString()},'UTC',${now.toISOString()},true,0,${JSON.stringify(snapshot)}::jsonb,${actor})`;
+      await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now })).resolves.toBe('noop');
+      await expect(generateDueOccurrence({ sql, recurrenceRuleId: ruleId, now })).resolves.toBe('noop');
+      const [rule] = await sql<{ is_active: boolean; generated_count: number; next_run_at: Date; rule_config: Record<string, unknown> }[]>`SELECT is_active,generated_count,next_run_at,rule_config FROM recurrence_rules WHERE id=${ruleId}`;
+      expect(rule.is_active).toBe(false);
+      expect(rule.generated_count).toBe(0);
+      expect(new Date(rule.next_run_at).toISOString()).toBe(now.toISOString());
+      expect(rule.rule_config).toHaveProperty('failure');
+      expect((await sql`SELECT id FROM tasks WHERE recurrence_rule_id=${ruleId}`)).toHaveLength(0);
+      expect((await sql`SELECT id FROM recurrence_occurrences WHERE recurrence_rule_id=${ruleId}`)).toHaveLength(0);
+    }
+  });
+
+  it('enforces merged-template initial status for nonadmin creators while preserving the admin exception', async () => {
+    const memberRole = (await sql`INSERT INTO roles(code,name) VALUES('MEMBER','Member') ON CONFLICT(code) DO UPDATE SET name=EXCLUDED.name RETURNING id`)[0].id;
+    await sql`UPDATE workspace_memberships SET role_id=${memberRole} WHERE workspace_id=${ids.workspace} AND user_id=${ids.assignee}`;
+    const now = new Date('2027-01-02T09:00:00.000Z');
+    for (const [creator, status, result] of [[ids.assignee, ids.nonInitialStatus, 'noop'], [ids.assignee, ids.status, 'generated'], [ids.user, ids.nonInitialStatus, 'generated']] as const) {
+      const id = randomUUID();
+      await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${id},${ids.workspace},'Initial status policy','DAILY',1,${now.toISOString()},'UTC',${now.toISOString()},true,0,${JSON.stringify({ title: 'Policy occurrence', workflow_id: ids.workflow, status_id: status, team_id: ids.team })}::jsonb,${creator})`;
+      await expect(generateDueOccurrence({ sql, recurrenceRuleId: id, now })).resolves.toBe(result);
+      const [rule] = await sql`SELECT * FROM recurrence_rules WHERE id=${id}`;
+      const tasks = await sql`SELECT * FROM tasks WHERE recurrence_rule_id=${id}`;
+      if (result === 'noop') {
+        expect(rule.is_active).toBe(false);
+        expect(rule.rule_config.failure.code).toBe('INVALID_TRANSITION');
+        expect(rule.generated_count).toBe(0);
+        expect(new Date(rule.next_run_at).toISOString()).toBe(now.toISOString());
+        expect(tasks).toHaveLength(0);
+        expect(await sql`SELECT * FROM recurrence_occurrences WHERE recurrence_rule_id=${id}`).toHaveLength(0);
+      } else {
+        expect(rule.is_active).toBe(true);
+        expect(tasks).toHaveLength(1);
+        expect(tasks[0].status_id).toBe(status);
+      }
+    }
+  });
   it('rejects cross-workspace team references', async () => {
     const badRule = randomUUID();
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${badRule},${ids.workspace},'Bad Team','DAILY',1,'2026-08-29T09:00:00.000Z','UTC','2026-08-30T12:00:00.000Z',true,1,${JSON.stringify({ title: 'Bad Team', workflow_id: ids.workflow, team_id: ids.badTeam, assignee_ids: [ids.assignee], primary_assignee_id: ids.assignee })}::jsonb,${ids.user})`;
-    await expect(generateDueOccurrence({ sql, recurrenceRuleId: badRule, now: new Date('2026-08-30T12:00:00.000Z') })).rejects.toThrow(/TEAM_SCOPE_MISMATCH/);
+    await expect(generateDueOccurrence({ sql, recurrenceRuleId: badRule, now: new Date('2026-08-30T12:00:00.000Z') })).resolves.toBe('noop');
+    const [failed] = await sql`SELECT is_active,rule_config FROM recurrence_rules WHERE id=${badRule}`;
+    expect(failed.is_active).toBe(false);
+    expect(failed.rule_config.failure.code).toBe('FORBIDDEN');
+    expect(await sql`SELECT id FROM tasks WHERE recurrence_rule_id=${badRule}`).toHaveLength(0);
   });
 
   it('does not generate future or stopped rules', async () => {

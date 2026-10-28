@@ -3,9 +3,9 @@
 - Resolved (Phase 6): Recurrence rules store canonical scheduling state in PostgreSQL `recurrence_rules`, with occurrence-ledger idempotency via `UNIQUE(recurrence_rule_id, scheduled_for)`. Monthly anchors 29/30/31 fall back to the last valid day of shorter months without anchor drift.
 - Resolved (Phase 6): Transactional outbox persists `PENDING`/`FAILED`/`DISPATCHED` state; worker runtime uses BullMQ wake-up hints and PostgreSQL-advisory-locked chronological reconciliation catch-up.
 - Open (Phase 6 follow-up): Exact `CUSTOM` recurrence grammar remains reserved and unsupported.
-- Open: Inactive/removed future assignee behavior if recurrence template references change after creation.
+- Resolved (Phase 13.4 R03): Recurrence revalidates creator/template authority and active assignees before generation; permanent permission/reference failures disable the rule with recorded failure, no occurrence or historical mutation. See [ADR-003](ADR-003-task-rbac.md).
 - Open: DST ambiguous/nonexistent local time semantics beyond anchored timezone conversions.
-- Open: Granular RBAC beyond provisional ADMIN-only team mutation policy.
+- Resolved (Phase 13.4 R03): Granular task RBAC D1–D7, creator-only non-manager detail edits, assigned-only Field Worker execution, archived-team read-only non-admin scope. See [ADR-003](ADR-003-task-rbac.md). Other module permissions are unchanged.
 - Resolved (Phase 8): Operational reporting excludes soft-deleted tasks, terminal statuses, and `CANCELLED`; KPI eligibility excludes soft-deleted tasks and `CANCELLED` but includes completed terminal work.
 - Resolved (Phase 8): Reporting intervals use half-open bounds (`from <= value < to`); overdue uses strict `due_at < evaluation_at`; KPI calculations cap completion state at evaluation time.
 - Resolved (Phase 8): My Work uses workspace-local Today boundaries, a seven-local-day Upcoming window, and independent PostgreSQL timezone conversion for DST-safe boundaries; undated assigned tasks remain excluded.

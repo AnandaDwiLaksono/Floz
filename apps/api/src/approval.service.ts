@@ -2,6 +2,9 @@ import { BadRequestException, ConflictException, ForbiddenException, Inject, Inj
 import { AuthService } from './auth';
 import type { CreateApprovalRequestDto, ApprovalQueryDto, ApproveStepDto, RejectStepDto, CancelApprovalDto } from './approval.dto';
 import type { Sql, TransactionSql } from 'postgres';
+import { taskVisibilitySql } from '@floz/database';
+import { authorizeTaskTx } from './task-core';
+
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -65,15 +68,17 @@ export class ApprovalService {
   }
 
   private async validateTaskAccess(sqlClient: Sql | TransactionSql, workspaceId: string, taskId: string, userId: string): Promise<boolean> {
-    const task = (await sqlClient<{ id: string; team_id: string | null }[]>`SELECT id, team_id FROM tasks WHERE id=${taskId} AND workspace_id=${workspaceId} AND deleted_at IS NULL`)[0];
-    if (!task) return false;
-    if (task.team_id) {
-      const isMember = (await sqlClient<{ user_id: string }[]>`SELECT user_id FROM team_memberships WHERE team_id=${task.team_id} AND user_id=${userId} AND left_at IS NULL`)[0];
-      const isManager = (await sqlClient<{ id: string }[]>`SELECT id FROM teams WHERE id=${task.team_id} AND manager_user_id=${userId} AND is_active=true`)[0];
-      const isAdmin = (await sqlClient<{ user_id: string }[]>`SELECT m.user_id FROM workspace_memberships m JOIN roles r ON r.id=m.role_id WHERE m.workspace_id=${workspaceId} AND m.user_id=${userId} AND r.code='ADMIN'`)[0];
-      if (!isMember && !isManager && !isAdmin) return false;
-    }
-    return true;
+    return Boolean((await sqlClient<{ id: string }[]>`SELECT t.id FROM tasks t WHERE t.id=${taskId} AND ${taskVisibilitySql(sqlClient, workspaceId, userId)}`)[0]);
+  }
+
+  private async requireLinkedTaskWritable(sqlTx: TransactionSql, workspaceId: string, actorId: string, taskId: string | null) {
+    if (!taskId) return;
+    const fact = (await sqlTx<{ team_id: string | null; admin: boolean }[]>`
+      SELECT t.team_id,
+        EXISTS (SELECT 1 FROM workspace_memberships wm JOIN roles r ON r.id=wm.role_id WHERE wm.workspace_id=${workspaceId} AND wm.user_id=${actorId} AND wm.status='ACTIVE' AND r.code='ADMIN') AS admin
+      FROM tasks t WHERE t.id=${taskId} AND t.workspace_id=${workspaceId} FOR SHARE OF t
+    `)[0];
+    if (fact?.team_id && !fact.admin && (await sqlTx<{ is_active: boolean }[]>`SELECT is_active FROM teams WHERE id=${fact.team_id} FOR SHARE`)[0]?.is_active === false) throw new ForbiddenException('FORBIDDEN');
   }
 
   async create(workspaceId: string, actorId: string, input: CreateApprovalRequestDto) {
@@ -106,7 +111,9 @@ export class ApprovalService {
         if (!task) throw new UnprocessableEntityException('CROSS_WORKSPACE_REFERENCE');
 
         const requesterHasAccess = await this.validateTaskAccess(sqlTx, workspaceId, input.task_id, actorId);
-        if (!requesterHasAccess) throw new ForbiddenException('FORBIDDEN');
+        if (!requesterHasAccess) throw new NotFoundException('NOT_FOUND');
+        const linkedTask = await authorizeTaskTx(sqlTx, workspaceId, actorId, input.task_id, 'view');
+        if (linkedTask.role !== 'ADMIN' && linkedTask.team_id && !linkedTask.team_active) throw new ForbiddenException('FORBIDDEN');
 
         const approverHasAccess = await this.validateTaskAccess(sqlTx, workspaceId, input.task_id, input.approver_user_id!);
         if (!approverHasAccess) throw new UnprocessableEntityException('INVALID_APPROVER_TARGET');
@@ -313,6 +320,7 @@ export class ApprovalService {
         FOR UPDATE
       `)[0];
       if (!request) throw new NotFoundException('NOT_FOUND');
+      await this.requireLinkedTaskWritable(sqlTx, workspaceId, actorId, request.task_id);
 
       const step = (await sqlTx<{ id: string; status: string; approver_user_id: string }[]>`
         SELECT id, status, approver_user_id
@@ -393,6 +401,7 @@ export class ApprovalService {
         FOR UPDATE
       `)[0];
       if (!request) throw new NotFoundException('NOT_FOUND');
+      await this.requireLinkedTaskWritable(sqlTx, workspaceId, actorId, request.task_id);
 
       const step = (await sqlTx<{ id: string; status: string; approver_user_id: string }[]>`
         SELECT id, status, approver_user_id
@@ -471,6 +480,7 @@ export class ApprovalService {
         FOR UPDATE
       `)[0];
       if (!request) throw new NotFoundException('NOT_FOUND');
+      await this.requireLinkedTaskWritable(sqlTx, workspaceId, actorId, request.task_id);
 
       const step = (await sqlTx<{ id: string; status: string; approver_user_id: string }[]>`
         SELECT id, status, approver_user_id

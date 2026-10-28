@@ -315,6 +315,24 @@ describe('Task 8 Calendar reschedule flow', () => {
     expect(await screen.findByText(/Versi tugas berubah/i)).toBeInTheDocument();
   });
 
+  it('preserves the edit draft and conflict when team metadata finishes loading', async () => {
+    const teams = deferred<Awaited<ReturnType<typeof api.workspaces.teams>>>();
+    vi.mocked(api.workspaces.teams).mockReturnValue(teams.promise);
+    mockSearchParams = new URLSearchParams('selected_task_id=task-1&edit_schedule=1');
+    vi.mocked(api.tasks.update).mockRejectedValue(new ApiError(409, 'VERSION_CONFLICT', 'Task was modified by another user'));
+
+    render(<TasksPage />);
+    const dueInput = await screen.findByLabelText(/Tenggat/i);
+    fireEvent.change(dueInput, { target: { value: '2026-08-19T10:00' } });
+    fireEvent.click(screen.getByRole('button', { name: /Simpan perubahan/i }));
+    expect(await screen.findByText(/Versi tugas berubah/i)).toBeInTheDocument();
+
+    await act(async () => teams.resolve({ data: [] }));
+    expect(screen.getByLabelText(/Tenggat/i)).toHaveValue('2026-08-19T10:00');
+    expect(screen.getByText(/Versi tugas berubah/i)).toBeInTheDocument();
+    expect(api.tasks.get).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects start_at > due_at schedule input before or at submission', async () => {
     mockSearchParams = new URLSearchParams('selected_task_id=task-1&edit_schedule=1&cal_view=month&cal_date=2026-08-01');
 
