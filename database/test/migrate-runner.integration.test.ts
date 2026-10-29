@@ -47,7 +47,7 @@ describe('compiled session-locked migrator', () => {
     expect(await runCompiled('test')).toBe(0);
     const sql = postgres(databaseUrl, { max: 1 });
     const rows = await sql`select count(*)::int as count from drizzle.__drizzle_migrations`;
-    expect(rows[0].count).toBe(10);
+    expect(rows[0].count).toBe(11);
     await sql.end();
   });
 
@@ -60,7 +60,10 @@ describe('compiled session-locked migrator', () => {
     const sql = postgres(databaseUrl, { max: 1 });
     await sql`drop table if exists workspace_join_codes, workspace_join_requests, workspace_invitations cascade`;
     await sql`alter table workspaces drop column if exists join_policy`;
-    await sql`delete from drizzle.__drizzle_migrations where created_at = 1789100000000`;
+    await sql`alter table accounts drop constraint accounts_provider_id_account_id_unique`;
+    await sql`alter table accounts alter column issuer set not null`;
+    await sql`alter table accounts add constraint accounts_issuer_account_id_unique unique(issuer, account_id)`;
+    await sql`delete from drizzle.__drizzle_migrations where created_at >= 1789100000000`;
     await migrateDatabase(databaseUrl, { nodeEnv: 'test' });
     const latest = await sql`select count(*)::int as count from drizzle.__drizzle_migrations where created_at = 1789100000000`;
     expect(latest[0].count).toBe(1);
@@ -125,7 +128,10 @@ describe('compiled session-locked migrator', () => {
     const sql = postgres(databaseUrl, { max: 1 });
     await sql`drop table if exists workspace_join_codes, workspace_join_requests, workspace_invitations cascade`;
     await sql`alter table workspaces drop column if exists join_policy`;
-    await sql`delete from drizzle.__drizzle_migrations where created_at = 1789100000000`;
+    await sql`alter table accounts drop constraint accounts_provider_id_account_id_unique`;
+    await sql`alter table accounts alter column issuer set not null`;
+    await sql`alter table accounts add constraint accounts_issuer_account_id_unique unique(issuer, account_id)`;
+    await sql`delete from drizzle.__drizzle_migrations where created_at >= 1789100000000`;
     await sql.end();
     const stages: string[] = [];
     let kill: Promise<unknown> | undefined;

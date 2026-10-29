@@ -59,6 +59,26 @@ describe('Auth persistence', () => {
     await request(app!.getHttpServer()).post('/api/v1/auth/login').send({ email: 'member@example.com', password: 'new-password-123' }).expect(200);
   });
 
+  it('authenticates historical issuer accounts and refreshes sessions without rewriting identity', async () => {
+    const { sql } = createDatabase(databaseUrl);
+    try {
+      await sql`UPDATE accounts SET issuer='local:credential' WHERE provider_id='credential'`;
+      const before = await sql`SELECT id, user_id, account_id, provider_id, password_hash, issuer FROM accounts ORDER BY id`;
+      const login = await request(app!.getHttpServer()).post('/api/v1/auth/login').send({ email: 'admin@example.com', password: 'password123' }).expect(200);
+      const cookie = login.headers['set-cookie'][0].split(';')[0];
+      const session = (await sql`SELECT id, token, user_id FROM sessions`)[0];
+      const stale = new Date(Date.now() - 3 * 86400000);
+      await sql`UPDATE sessions SET updated_at=${stale.toISOString()}, expires_at=now() + interval '1 hour' WHERE id=${session.id}`;
+      await request(app!.getHttpServer()).get('/api/v1/me').set('Cookie', cookie).expect(200);
+      const refreshed = (await sql`SELECT id, token, user_id, updated_at FROM sessions WHERE id=${session.id}`)[0];
+      expect(new Date(refreshed.updated_at).getTime()).toBeGreaterThan(stale.getTime());
+      expect({ id: refreshed.id, token: refreshed.token, user_id: refreshed.user_id }).toEqual(session);
+      expect(await sql`SELECT id, user_id, account_id, provider_id, password_hash, issuer FROM accounts ORDER BY id`).toEqual(before);
+    } finally {
+      await sql.end();
+    }
+  });
+
   it('rejects public signup HTTP routes', async () => {
     await request(app!.getHttpServer()).post('/api/v1/auth/sign-up/email').send({ email: 'x@example.com', password: 'password123', name: 'X' }).expect(404);
   });

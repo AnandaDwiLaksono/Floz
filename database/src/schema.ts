@@ -21,7 +21,7 @@ export const users = pgTable('users', {
 export const accounts = pgTable('accounts', {
   id: uuid('id').primaryKey().defaultRandom(),
   userId: uuid('user_id').notNull().references(() => users.id),
-  issuer: varchar('issuer', { length: 255 }).notNull(),
+  issuer: varchar('issuer', { length: 255 }),
   accountId: varchar('account_id', { length: 255 }).notNull(),
   providerId: varchar('provider_id', { length: 255 }).notNull(),
   password: text('password_hash'),
@@ -33,7 +33,7 @@ export const accounts = pgTable('accounts', {
   scope: text('scope'),
   createdAt: now(),
   updatedAt: updated()
-}, (table) => ({ accountIdentity: unique().on(table.issuer, table.accountId) }));
+}, (table) => ({ accountIdentity: unique().on(table.providerId, table.accountId) }));
 
 export const sessions = pgTable('sessions', {
   id: uuid('id').primaryKey().defaultRandom(),
