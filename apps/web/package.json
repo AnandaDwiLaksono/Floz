@@ -30,7 +30,6 @@
     "@types/node": "^22.13.10",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",
-    "@vitejs/plugin-react": "^6.1.0",
     "better-auth": "1.7.7",
     "drizzle-orm": "^0.45.2",
     "eslint-config-next": "15.5.28",
@@ -39,6 +38,6 @@
     "tailwindcss": "^4.0.12",
     "typescript": "^5.8.2",
     "tsx": "^4.19.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   }
 }
