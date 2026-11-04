@@ -1,3 +1,4 @@
+import { BlockList, isIP } from 'node:net';
 import { z } from 'zod';
 
 export type NodeEnv = 'development' | 'test' | 'production';
@@ -6,6 +7,29 @@ const nodeEnv = z.enum(['development', 'test', 'production']).default('developme
 
 const isLocalhostHost = (hostname: string): boolean => {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
+};
+
+const nonPublicAddresses = new BlockList();
+for (const [address, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24],
+  ['192.88.99.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15],
+  ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 3]
+] as const) nonPublicAddresses.addSubnet(address, prefix, 'ipv4');
+for (const [address, prefix] of [
+  ['2001::', 23], ['2001:db8::', 32], ['2002::', 16], ['3fff::', 20]
+] as const) nonPublicAddresses.addSubnet(address, prefix, 'ipv6');
+const globalIpv6 = new BlockList();
+globalIpv6.addSubnet('2000::', 3, 'ipv6');
+
+const isPublicAppHostname = (hostname: string): boolean => {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  const family = isIP(host);
+  if (family === 4) return !nonPublicAddresses.check(host, 'ipv4');
+  if (family === 6) return globalIpv6.check(host, 'ipv6') && !nonPublicAddresses.check(host, 'ipv6');
+  // DNS ownership/resolution and reachability remain operator gates, not startup network calls.
+  return host.includes('.') && !host.endsWith('.') &&
+    !/(^|\.)(localhost|local|internal|lan|test|invalid|example|onion|home\.arpa)$/.test(host);
 };
 
 export const normalizeOrigins = (
@@ -174,6 +198,9 @@ export const apiEnvSchema = z.object({
   BETTER_AUTH_URL: z.string().url().optional(),
   ALLOWED_ORIGINS: z.string().optional(),
   ALLOWED_ORIGIN: z.string().optional(),
+  RESEND_API_KEY: z.string().optional(),
+  EMAIL_FROM: z.string().optional(),
+  APP_URL: z.string().optional(),
   DB_POOL_MAX: z.coerce.number().int().positive().default(1),
   DB_SSL: z.enum(['true', 'false']).optional(),
   NODE_TLS_REJECT_UNAUTHORIZED: z.string().optional()
@@ -227,6 +254,29 @@ export const parseApiEnv = (rawEnv: NodeJS.ProcessEnv) => {
 
   const origins = normalizeOrigins(rawEnv, parsed.NODE_ENV);
 
+  if (parsed.NODE_ENV === 'production') {
+    if (!parsed.RESEND_API_KEY || !/^\S+$/.test(parsed.RESEND_API_KEY)) {
+      throw new Error('RESEND_API_KEY is required and must not contain whitespace in production');
+    }
+    const sender = parsed.EMAIL_FROM;
+    const mailbox = sender?.match(/^[^<>\r\n]+ <([^<>]+)>$/)?.[1] ?? sender;
+    if (!mailbox || !z.email().safeParse(mailbox).success || /[\r\n]/.test(sender ?? '') ||
+        /@(localhost|.*\.(local|localhost))$/i.test(mailbox)) {
+      throw new Error('EMAIL_FROM must contain a valid public sender email in production');
+    }
+    try {
+      if (!parsed.APP_URL || /[\s,]/.test(parsed.APP_URL)) throw new Error();
+      const appOrigin = normalizeOrigins({ ALLOWED_ORIGINS: parsed.APP_URL }, 'production')[0];
+      const hostname = new URL(appOrigin).hostname;
+      if (parsed.APP_URL !== appOrigin || !origins.includes(appOrigin) ||
+          !isPublicAppHostname(hostname)) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error('APP_URL must be an approved non-local HTTPS application origin in production');
+    }
+  }
+
   if (parsed.DB_POOL_MAX > 2) {
     throw new Error('API database connection pool max cannot exceed 2');
   }
@@ -244,7 +294,7 @@ export const parseWorkerEnv = (rawEnv: NodeJS.ProcessEnv) => {
     if (!parsed.DATABASE_URL) {
       throw new Error('DATABASE_URL is required in production');
     }
-    if (!parsed.REDIS_URL) {
+    if (!rawEnv.REDIS_URL) {
       throw new Error('REDIS_URL is required in production');
     }
   }

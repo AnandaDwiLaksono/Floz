@@ -12,6 +12,11 @@ import {
 
 describe('Task 1 — Configuration Contract and Origin Normalization', () => {
   const validSecret = 'a-very-long-production-secret-with-at-least-32-chars-random';
+  const productionEmail = {
+    RESEND_API_KEY: 're_synthetic_only',
+    EMAIL_FROM: 'Floz <no-reply@example.com>',
+    APP_URL: 'https://app.example.com'
+  };
 
   describe('Origin Normalization', () => {
     it('parses comma-separated ALLOWED_ORIGINS and trims whitespace', () => {
@@ -64,11 +69,12 @@ describe('Task 1 — Configuration Contract and Origin Normalization', () => {
 
     it('proves API env requires DB/auth/origins but not Redis', () => {
       const apiEnv = parseApiEnv({
+        ...productionEmail,
         NODE_ENV: 'production',
         DATABASE_URL: 'postgres://user:pass@db.floz.neon.tech/floz',
         BETTER_AUTH_SECRET: validSecret,
         BETTER_AUTH_URL: 'https://api.floz.local',
-        ALLOWED_ORIGINS: 'https://app.floz.local'
+        ALLOWED_ORIGINS: productionEmail.APP_URL
       });
       expect(apiEnv.DATABASE_URL).toBeDefined();
       expect(apiEnv.BETTER_AUTH_SECRET).toBeDefined();
@@ -147,16 +153,17 @@ describe('Task 1 — Configuration Contract and Origin Normalization', () => {
     describe('parseApiEnv', () => {
       it('parses valid production environment', () => {
         const env = parseApiEnv({
+          ...productionEmail,
           NODE_ENV: 'production',
           API_PORT: '3001',
           DATABASE_URL: 'postgres://user:pass@db.floz.neon.tech/floz',
           BETTER_AUTH_SECRET: validSecret,
           BETTER_AUTH_URL: 'https://api.floz.local',
-          ALLOWED_ORIGINS: 'https://app.floz.local'
+          ALLOWED_ORIGINS: productionEmail.APP_URL
         });
         expect(env.NODE_ENV).toBe('production');
         expect(env.API_PORT).toBe(3001);
-        expect(env.ALLOWED_ORIGINS).toEqual(['https://app.floz.local']);
+        expect(env.ALLOWED_ORIGINS).toEqual([productionEmail.APP_URL]);
         expect(env.DB_POOL_MAX).toBe(2);
       });
 

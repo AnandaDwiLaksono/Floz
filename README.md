@@ -23,3 +23,6 @@ pnpm --filter @floz/worker start
 ```
 
 API health: `GET http://localhost:3001/api/v1/health`.
+
+Environment contract, production template, and deferred deployment gates:
+[Production environment](docs/runbooks/production-environment.md).

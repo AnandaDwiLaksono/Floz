@@ -5,6 +5,7 @@ coverage
 .env
 .env.*
 !.env.example
+!infra/.env.production.example
 test-results
 playwright-report
 blob-report
