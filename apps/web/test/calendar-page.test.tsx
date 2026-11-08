@@ -212,7 +212,7 @@ describe('Task 8 Calendar reschedule flow', () => {
     render(<TasksPage />);
     await waitFor(() => expect(api.tasks.get).toHaveBeenCalledWith('workspace-1', 'task-1'));
 
-    const dueInput = screen.getByLabelText(/Tenggat/i);
+    const dueInput = await screen.findByLabelText(/Tenggat/i);
     fireEvent.change(dueInput, { target: { value: '2026-08-19T10:00' } });
 
     const saveBtn = screen.getByRole('button', { name: /Simpan perubahan/i });
@@ -309,7 +309,7 @@ describe('Task 8 Calendar reschedule flow', () => {
     render(<TasksPage />);
     await waitFor(() => expect(api.tasks.get).toHaveBeenCalledWith('workspace-1', 'task-1'));
 
-    const saveBtn = screen.getByRole('button', { name: /Simpan perubahan/i });
+    const saveBtn = await screen.findByRole('button', { name: /Simpan perubahan/i });
     fireEvent.click(saveBtn);
 
     expect(await screen.findByText(/Versi tugas berubah/i)).toBeInTheDocument();
@@ -333,13 +333,19 @@ describe('Task 8 Calendar reschedule flow', () => {
     expect(api.tasks.get).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects start_at > due_at schedule input before or at submission', async () => {
+  it.each(['immediate', 'deferred'])('rejects start_at > due_at schedule input before or at submission (%s response)', async (response) => {
     mockSearchParams = new URLSearchParams('selected_task_id=task-1&edit_schedule=1&cal_view=month&cal_date=2026-08-01');
+    const detail = deferred<Awaited<ReturnType<typeof api.tasks.get>>>();
+    if (response === 'deferred') vi.mocked(api.tasks.get).mockReturnValueOnce(detail.promise);
 
     render(<TasksPage />);
     await waitFor(() => expect(api.tasks.get).toHaveBeenCalledWith('workspace-1', 'task-1'));
+    if (response === 'deferred') {
+      expect(screen.queryByLabelText(/Mulai/i)).not.toBeInTheDocument();
+      detail.resolve({ data: sampleTaskDetail });
+    }
 
-    const startInput = screen.getByLabelText(/Mulai/i);
+    const startInput = await screen.findByLabelText(/Mulai/i);
     const dueInput = screen.getByLabelText(/Tenggat/i);
 
     fireEvent.change(startInput, { target: { value: '2026-08-20T10:00' } });

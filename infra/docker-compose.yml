@@ -30,7 +30,7 @@ services:
       EMAIL_FROM: ${EMAIL_FROM:?EMAIL_FROM required}
       APP_URL: ${APP_URL:?APP_URL required}
       TRUSTED_PROXY_IPS: 172.30.0.2
-    networks: [private]
+    networks: [private, egress]
   web:
     build: { context: .., dockerfile: infra/docker/web.Dockerfile }
     expose: ["3000"]
@@ -45,7 +45,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}
       REDIS_URL: ${REDIS_URL:?REDIS_URL required}
       REDIS_TLS: ${REDIS_TLS:-true}
-    networks: [private]
+    networks: [private, egress]
     tmpfs: ["/run/floz-worker:rw,noexec,nosuid,size=1m,mode=1777"]
     read_only: true
   migrator:
@@ -53,13 +53,17 @@ services:
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}
-    networks: [private]
+    networks: [private, egress]
 
 networks:
   ingress: {}
+  egress:
+    driver: bridge
+    internal: false
   private:
     internal: true
     ipam:
       config:
         - subnet: 172.30.0.0/24
+          ip_range: 172.30.0.128/25
 volumes: { caddy_data: {}, caddy_config: {} }
