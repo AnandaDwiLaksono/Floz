@@ -18,6 +18,9 @@ services:
         ipv4_address: 172.30.0.2
   api:
     build: { context: .., dockerfile: infra/docker/api.Dockerfile }
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
     expose: ["3001"]
     environment:
       NODE_ENV: production
@@ -30,6 +33,12 @@ services:
       EMAIL_FROM: ${EMAIL_FROM:?EMAIL_FROM required}
       APP_URL: ${APP_URL:?APP_URL required}
       TRUSTED_PROXY_IPS: 172.30.0.2
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/v1/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
     networks: [private, egress]
   web:
     build:
@@ -43,6 +52,9 @@ services:
     networks: [private]
   worker:
     build: { context: .., dockerfile: infra/docker/worker.Dockerfile }
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}
@@ -53,6 +65,7 @@ services:
     read_only: true
   migrator:
     build: { context: .., dockerfile: infra/docker/migrate.Dockerfile }
+    restart: "no"
     environment:
       NODE_ENV: production
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}

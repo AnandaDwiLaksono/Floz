@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { readMigrationFiles } from 'drizzle-orm/migrator';
 import { normalizePostgresTls, parseMigrationEnv, type NodeEnv } from '@floz/config';
@@ -118,8 +118,18 @@ export async function migrateDatabase(url: string, options: MigrateOptions = {})
   }
 }
 
-if (import.meta.url === new URL(`file://${process.argv[1]}`).href) {
-  const url = process.env.DATABASE_URL;
-  if (!url) throw new Error('DATABASE_URL is required');
-  await migrateDatabase(url, { nodeEnv: (process.env.NODE_ENV ?? 'production') as NodeEnv, dbSsl: process.env.DB_SSL });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const url = process.env.DATABASE_URL;
+    if (!url) throw new Error('DATABASE_URL is required');
+    await migrateDatabase(url, { nodeEnv: (process.env.NODE_ENV ?? 'production') as NodeEnv, dbSsl: process.env.DB_SSL });
+    console.info('migration.succeeded');
+  } catch (error) {
+    const timedOut = error instanceof Error && error.message === 'Database migration timed out';
+    const code = (error as { code?: string })?.code;
+    const unavailable = ['ECONNREFUSED', 'ENOTFOUND', 'EHOSTUNREACH', 'ETIMEDOUT', 'CONNECT_TIMEOUT'].includes(code ?? '');
+    // Do not print SQL, connection URLs or driver errors containing credentials.
+    console.error(timedOut ? 'migration.timeout' : unavailable ? 'migration.dependency_unavailable' : 'migration.failed');
+    process.exitCode = timedOut ? 124 : 1;
+  }
 }

@@ -26,3 +26,6 @@ API health: `GET http://localhost:3001/api/v1/health`.
 
 Environment contract, production template, and deferred deployment gates:
 [Production environment](docs/runbooks/production-environment.md).
+
+Release/startup ordering: [Migration startup gate](docs/runbooks/migration-startup-gate.md).
+Local commands above are development tools, not deployment entrypoints.

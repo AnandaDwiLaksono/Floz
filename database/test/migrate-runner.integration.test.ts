@@ -56,6 +56,21 @@ describe('compiled session-locked migrator', () => {
     await expect(migrateDatabase(databaseUrl, { nodeEnv: 'invalid' as never })).rejects.toThrow();
   });
 
+  it('propagates CLI connection failure without exposing driver details', async () => {
+    const child = spawn(process.execPath, ['dist/migrate.js'], {
+      cwd: new URL('..', import.meta.url),
+      env: { ...process.env, NODE_ENV: 'test', DB_SSL: 'false', DATABASE_URL: 'postgres://synthetic-secret@127.0.0.1:1/unavailable' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+    const [code] = await once(child, 'exit');
+    expect(code).toBe(1);
+    expect(output.trim()).toBe('migration.dependency_unavailable');
+    expect(output).not.toContain('synthetic-secret');
+  });
+
   it('applies the latest migration to a valid populated pre-latest database', async () => {
     const sql = postgres(databaseUrl, { max: 1 });
     await sql`drop table if exists workspace_join_codes, workspace_join_requests, workspace_invitations cascade`;
@@ -150,7 +165,14 @@ describe('compiled session-locked migrator', () => {
 
   it('fails only after timeout termination settles with no later work', async () => {
     const queries: string[] = [];
-    await expect(migrateDatabase(databaseUrl, { nodeEnv: 'test', outerTimeoutMs: 0, onQuery: (query) => { queries.push(query); } })).rejects.toThrow('timed out');
+    await expect(migrateDatabase(databaseUrl, {
+      nodeEnv: 'test',
+      outerTimeoutMs: 1000,
+      onBackendPid: async (_pid, stage) => {
+        if (stage === 'locked') await new Promise((resolve) => setTimeout(resolve, 1500));
+      },
+      onQuery: (query) => { queries.push(query); }
+    })).rejects.toThrow('timed out');
     const settledCount = queries.length;
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(queries).toHaveLength(settledCount);

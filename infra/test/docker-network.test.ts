@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 const compose = readFileSync(resolve(__dirname, '../docker-compose.yml'), 'utf8').replace(/\r\n/g, '\n');
 const services = compose.split('\nnetworks:')[0];
-const service = (name: string) => services.split(`  ${name}:\n`)[1].split(/\n  [a-z]+:\n/)[0];
+const service = (name: string) => services.split(new RegExp(`^  ${name}:\\n`, 'm'))[1].split(/\n  [a-z]+:\n/)[0];
 
 describe('R08 Docker network boundaries', () => {
   it('keeps dynamic allocations outside the fixed trusted proxy address', () => {

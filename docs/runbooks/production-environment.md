@@ -1,6 +1,6 @@
 # Production environment contract — R10
 
-Scope: Phase 13.4 B1 environment contract and B3/R09 Web build configuration. No deployment approval. B2/R08 network remediation is documented separately; R11 migration orchestration remains OPEN. R07 is not changed or accepted.
+Scope: Phase 13.4 B1 environment contract and B3/R09 Web build configuration. No deployment approval. B2/R08 network remediation is documented separately; B4/R11 ordering and the supported release command are documented in [migration startup gate](migration-startup-gate.md). R07 is not changed or accepted.
 
 ## Sources and injection
 
@@ -85,7 +85,7 @@ Production APP_URL rejects single-label/local/reserved DNS names (including `.lo
 | Worker REDIS_TLS | schema/client supported, absent Compose | Worker-only true default mapping; explicit invalid/insecure overrides still fail |
 | Docker context nested env | only root patterns explicit | nested .env/.env.* patterns explicit; no secret build args |
 | Web NEXT_PUBLIC_API_URL | runtime Compose only | required Compose build argument, validated before Next compilation; rebuild image when API target changes |
-| networks/migrator startup | existing contracts | B2/R08 topology unchanged by B3; R11 OPEN |
+| networks/migrator startup | existing contracts | B2/R08 topology unchanged; use the B4/R11 migration startup gate for releases |
 
 ## Verification boundary
 
