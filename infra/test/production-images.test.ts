@@ -10,10 +10,25 @@ describe('production artifacts', () => {
     const file = read(`infra/docker/${name}.Dockerfile`);
     expect(file).toContain('node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5');
     expect(file).toContain('pnpm install --frozen-lockfile');
-    expect(file).toContain('deploy --prod /out');
+    if (name === 'web') expect(file).toContain('/app/apps/web/.next/standalone');
+    else expect(file).toContain('deploy --prod /out');
     expect(file).toContain('ca-certificates');
     expect(file).toMatch(/USER floz/);
-    expect(file).not.toMatch(/standalone|SECRET|TOKEN|PASSWORD/);
+    expect(file).not.toMatch(/SECRET|TOKEN|PASSWORD/);
+  });
+
+  test('Web ships the traced monorepo runtime, public and static assets without build tooling', () => {
+    const file = read('infra/docker/web.Dockerfile');
+    const config = read('apps/web/next.config.ts');
+    expect(config).toContain("output: e2eDistDir ? undefined : 'standalone'");
+    expect(config).toContain("outputFileTracingRoot: resolve(__dirname, '../..')");
+    expect(config).toContain("outputFileTracingExcludes: { '*': ['**/node_modules/typescript', '**/node_modules/typescript/**'] }");
+    expect(file).toContain('/app/apps/web/public /app/apps/web/public');
+    expect(file).toContain('/app/apps/web/.next/static /app/apps/web/.next/static');
+    expect(file).toContain('HOSTNAME=0.0.0.0');
+    expect(file).toContain('CMD ["node", "apps/web/server.js"]');
+    expect(file).not.toMatch(/cp -a|transpileModule|next\/dist\/bin\/next|deploy --prod/);
+    expect(read('scripts/phase12-image-smoke.ps1')).toContain("createRequire('/app/apps/web/server.js')");
   });
 
   test('worker has exact private health contract', () => {

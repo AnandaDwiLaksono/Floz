@@ -10,7 +10,7 @@ const next = require.resolve('next/dist/bin/next');
 const port = 3199;
 const baseUrl = `http://127.0.0.1:${port}`;
 const distDir = '.next-security-headers-test';
-const env = { ...process.env, FLOZ_NEXT_DIST_DIR: distDir };
+const env: NodeJS.ProcessEnv = { ...process.env, NODE_ENV: 'production', NEXT_PUBLIC_API_URL: 'https://api.example.com', FLOZ_NEXT_DIST_DIR: distDir };
 let server: ChildProcess;
 
 async function buildApp() {

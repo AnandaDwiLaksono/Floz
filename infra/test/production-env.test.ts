@@ -20,11 +20,21 @@ describe('R10 least-privilege production environment mappings', () => {
     const compose = read('infra/docker-compose.yml');
     const web = compose.split('  web:')[1].split('  worker:')[0];
     expect(web).not.toMatch(/DATABASE_URL|REDIS_URL|BETTER_AUTH_SECRET|RESEND_API_KEY|EMAIL_FROM|APP_URL/);
-    expect(compose).not.toMatch(/args:/);
+    expect(compose.match(/^      args:/gm)).toHaveLength(1);
+    expect(web).toContain('        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL required}');
+    expect(web).not.toMatch(/^      NEXT_PUBLIC_API_URL:/m);
     for (const name of ['api', 'worker', 'web', 'migrate']) {
       expect(read(`infra/docker/${name}.Dockerfile`)).not.toMatch(/RESEND_API_KEY|EMAIL_FROM|APP_URL|BETTER_AUTH_SECRET/);
     }
     expect(read('.dockerignore')).toContain('**/.env');
     expect(read('.dockerignore')).toContain('**/.env.*');
+  });
+
+  it('passes only the public origin to the Web build stage before next build', () => {
+    const file = read('infra/docker/web.Dockerfile');
+    expect(file).toMatch(/ARG NEXT_PUBLIC_API_URL\r?\nENV NEXT_PUBLIC_API_URL=\$NEXT_PUBLIC_API_URL/);
+    expect(file.indexOf('ARG NEXT_PUBLIC_API_URL')).toBeLessThan(file.indexOf('RUN pnpm --filter @floz/web build'));
+    expect(file.split('FROM node:')[2]).not.toContain('NEXT_PUBLIC_API_URL');
+    expect(file).not.toMatch(/next.config\.(ts|js)|transpileModule/);
   });
 });

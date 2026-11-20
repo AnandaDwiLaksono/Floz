@@ -333,9 +333,17 @@ export const parseMigrationEnv = (rawEnv: NodeJS.ProcessEnv) => {
 };
 
 export const parseWebEnv = (rawEnv: NodeJS.ProcessEnv) => {
-  const parsed = webEnvSchema.parse(rawEnv);
-  if (parsed.NODE_ENV === 'production' && !parsed.NEXT_PUBLIC_API_URL.startsWith('https://')) {
-    throw new Error('NEXT_PUBLIC_API_URL must be a valid HTTPS URL in production');
+  if (rawEnv.NODE_ENV === 'production') {
+    try {
+      const value = rawEnv.NEXT_PUBLIC_API_URL;
+      if (!value) throw new Error();
+      const url = new URL(value);
+      if (value !== url.origin || url.protocol !== 'https:' || !isPublicAppHostname(url.hostname)) {
+        throw new Error();
+      }
+    } catch {
+      throw new Error('NEXT_PUBLIC_API_URL must be a public HTTPS origin in production');
+    }
   }
-  return parsed;
+  return webEnvSchema.parse(rawEnv);
 };

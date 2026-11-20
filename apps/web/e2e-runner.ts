@@ -49,9 +49,8 @@ async function main() {
     const pnpm = process.env.npm_execpath;
     if (!pnpm) throw new Error('Run E2E via pnpm --filter @floz/web e2e');
     run([pnpm, '--filter', '@floz/database', 'migrate']);
-    env.NODE_ENV = 'production';
+    // Loopback HTTP is a disposable test artifact, never a production build.
     run([pnpm, 'run', 'build'], '../..');
-    env.NODE_ENV = 'test';
     run(['node_modules/@playwright/test/cli.js', 'test', ...process.argv.slice(2)]);
   } finally {
     cleanupOwnedQaContainers(owner);

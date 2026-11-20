@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { api, apiFetch, ApiError } from '../lib/api-client';
 import { notificationRoute, taskRoute } from '../lib/task-route';
 
@@ -14,6 +14,16 @@ describe('taskRoute', () => {
 });
 
 describe('apiFetch client', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('never falls back to localhost in production', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    vi.stubEnv('NEXT_PUBLIC_API_URL', undefined);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    await expect(apiFetch('/me')).rejects.toThrow('NEXT_PUBLIC_API_URL is required in production');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
   });

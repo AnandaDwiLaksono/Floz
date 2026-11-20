@@ -32,11 +32,14 @@ services:
       TRUSTED_PROXY_IPS: 172.30.0.2
     networks: [private, egress]
   web:
-    build: { context: .., dockerfile: infra/docker/web.Dockerfile }
+    build:
+      context: ..
+      dockerfile: infra/docker/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL required}
     expose: ["3000"]
     environment:
       NODE_ENV: production
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL required}
     networks: [private]
   worker:
     build: { context: .., dockerfile: infra/docker/worker.Dockerfile }

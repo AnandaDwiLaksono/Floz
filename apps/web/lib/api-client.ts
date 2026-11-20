@@ -306,10 +306,11 @@ export interface PaginatedList<T> {
 }
 
 const getApiBaseUrl = () => {
-  if (typeof window !== 'undefined') {
-    return process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+  const value = process.env.NEXT_PUBLIC_API_URL;
+  if (!value && process.env.NODE_ENV === 'production') {
+    throw new Error('NEXT_PUBLIC_API_URL is required in production');
   }
-  return process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001';
+  return value || 'http://localhost:3001';
 };
 
 export async function apiFetch<T>(

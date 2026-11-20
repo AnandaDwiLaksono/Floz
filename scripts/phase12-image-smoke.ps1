@@ -14,7 +14,7 @@ foreach ($image in 'api','worker','web','migrator') {
 }
 $health = docker image inspect floz-worker:phase12 --format '{{json .Config.Healthcheck.Test}}'
 if ($health -notmatch 'node.*dist/health.js') { throw 'worker healthcheck mismatch' }
-docker run --rm --platform $Platform --network none --user floz --entrypoint node floz-web:phase12 node_modules/next/dist/bin/next --version
+docker run --rm --platform $Platform --network none --user floz --entrypoint node floz-web:phase12 -e "const r = require('node:module').createRequire('/app/apps/web/server.js'); console.log(r('next/package.json').version); r('next');"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $caddyfileAbs = (Resolve-Path "${PSScriptRoot}/../infra/Caddyfile").Path
 $caddyfileMount = ($caddyfileAbs -replace '\\', '/') -replace '^([A-Za-z]):', '/$1'
@@ -67,7 +67,7 @@ public class TrustAllCertsPolicy : ICertificatePolicy {
   }
   docker run -d --name phase12-api --platform $Platform --add-host host.docker.internal:host-gateway --network phase12-smoke --network-alias api --ip 172.30.0.3 -e NODE_ENV=test -e DB_SSL=false -e API_PORT=3001 -e DATABASE_URL=$HostDatabaseUrl -e BETTER_AUTH_SECRET=phase12-ci-secret-with-sufficient-entropy-123 -e BETTER_AUTH_URL=https://localhost -e ALLOWED_ORIGINS=https://localhost -e TRUSTED_PROXY_IPS=172.30.0.2 floz-api:phase12 | Out-Null
   docker run -d --name phase12-worker --platform $Platform --add-host host.docker.internal:host-gateway --network phase12-smoke --ip 172.30.0.4 --tmpfs /run/floz-worker:rw,noexec,nosuid,size=1m,mode=1777 -e NODE_ENV=test -e DB_SSL=false -e REDIS_TLS=false -e DATABASE_URL=$HostDatabaseUrl -e REDIS_URL=$HostRedisUrl floz-worker:phase12 | Out-Null
-  docker run -d --name phase12-web --platform $Platform --network phase12-smoke --network-alias web --ip 172.30.0.5 -e NODE_ENV=production -e NEXT_PUBLIC_API_URL=https://localhost floz-web:phase12 | Out-Null
+  docker run -d --name phase12-web --platform $Platform --network phase12-smoke --network-alias web --ip 172.30.0.5 -e NODE_ENV=production floz-web:phase12 | Out-Null
   docker run -d --name phase12-caddy --platform $Platform --network phase12-smoke --ip 172.30.0.2 -p 8443:443 -v "${caddyfileAbs}:/etc/caddy/Caddyfile:ro" -e API_HOST=localhost -e ACME_EMAIL=smoke@example.test -e TRUSTED_PROXY_IPS=172.30.0.2 -e CADDY_TLS_MODE='tls internal' caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d | Out-Null
   $apiInspect = docker inspect phase12-api | ConvertFrom-Json
   $published = $apiInspect[0].NetworkSettings.Ports.PSObject.Properties | Where-Object { $_.Value -ne $null }

@@ -252,9 +252,9 @@ describe('Task 1 — Configuration Contract and Origin Normalization', () => {
       it('does not require DATABASE_URL, REDIS_URL, or auth secrets', () => {
         const webEnv = parseWebEnv({
           NODE_ENV: 'production',
-          NEXT_PUBLIC_API_URL: 'https://api.floz.local'
+          NEXT_PUBLIC_API_URL: 'https://api.example.com'
         });
-        expect(webEnv.NEXT_PUBLIC_API_URL).toBe('https://api.floz.local');
+        expect(webEnv.NEXT_PUBLIC_API_URL).toBe('https://api.example.com');
       });
 
       it('rejects non-HTTPS NEXT_PUBLIC_API_URL in production', () => {
