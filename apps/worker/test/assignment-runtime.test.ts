@@ -57,3 +57,37 @@ for (const failure of [false, true]) {
     expect(end).toHaveBeenCalledOnce();
   });
 }
+
+it('bounds the enqueue deadline, ignores a late acknowledgement and drains on shutdown', async () => {
+  vi.stubEnv('DATABASE_URL', 'postgres://unused');
+  const end = vi.fn(async () => undefined);
+  vi.mocked(createDatabase).mockReturnValue({ sql: { end } } as unknown as ReturnType<typeof createDatabase>);
+  const row = { id: 'event-1', workspace_id: 'ws-1', aggregate_id: 'rule-1', event_type: 'RECURRENCE_WAKEUP', payload: {}, available_at: new Date(), attempt_count: 1, claimed_by: 'owner', claimed_until: new Date(Date.now() + 30_000) };
+  vi.mocked(claimOutboxBatch).mockResolvedValue([row]);
+  vi.mocked(markOutboxRetry).mockResolvedValue(true);
+  vi.mocked(markOutboxDispatched).mockResolvedValue(true);
+  const pending = Promise.withResolvers<void>();
+  const add = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
+  const close = async () => undefined;
+  const exit = vi.fn();
+  const runtime = await startWorkerRuntime({
+    env: parseWorkerEnv({ NODE_ENV: 'test' }), logger: createLogger('test', 'silent'), exit,
+    heartbeat: { initialize: close, stopping: close, remove: close },
+    createConnection: () => ({ status: 'ready', quit: close }),
+    createQueue: () => ({ close, add }), createWorker: () => ({ close }), startReconciliation: () => close
+  });
+  try {
+    expect(add).toHaveBeenCalledOnce();
+    expect(markOutboxRetry).not.toHaveBeenCalled();
+    await expect.poll(() => vi.mocked(markOutboxRetry).mock.calls.length, { timeout: 8500 }).toBeGreaterThanOrEqual(2);
+    expect(add).toHaveBeenCalledTimes(1);
+    pending.resolve();
+    await pending.promise;
+    expect(markOutboxDispatched).not.toHaveBeenCalled();
+    await expect.poll(() => vi.mocked(markOutboxDispatched).mock.calls.length, { timeout: 3000 }).toBe(1);
+    expect(add).toHaveBeenCalledTimes(2);
+    expect(add.mock.calls[1][2]).toEqual(add.mock.calls[0][2]);
+  } finally { pending.resolve(); await runtime.stop(); }
+  expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+  expect(end).toHaveBeenCalledOnce();
+}, 15000);

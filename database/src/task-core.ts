@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import { insertOutboxEvent } from './outbox.js';
 
 export type TaskTemplateReferences = { workflow_id: string; status_id: string };
@@ -8,7 +8,7 @@ export type TaskAssigneeInput = { user_id: string; is_primary?: boolean };
 export type TaskPatchInput = { title?: string; description?: string | null; priority?: string; start_at?: string | null; due_at?: string | null; version: number };
 export type TaskAssignPatchInput = { version: number; assignees: TaskAssigneeInput[] };
 
-export async function validateTaskTemplateReferences(sql: TransactionSql, workspaceId: string, input: TaskCreationInput): Promise<TaskTemplateReferences> {
+export async function validateTaskTemplateReferences(sql: ISql, workspaceId: string, input: TaskCreationInput): Promise<TaskTemplateReferences> {
   if (input.team_id) {
     const team = (await sql<{ id: string }[]>`SELECT id FROM teams WHERE id=${input.team_id} AND workspace_id=${workspaceId}`)[0];
     if (!team) throw new Error('TEAM_SCOPE_MISMATCH');
@@ -70,7 +70,7 @@ export async function validateTaskTemplateReferences(sql: TransactionSql, worksp
   return { workflow_id: workflowId, status_id: input.status_id ?? initialStatus.id };
 }
 
-export async function createTaskRecordTx(sql: TransactionSql, workspaceId: string, actorId: string, input: TaskCreationInput, workflow: TaskTemplateReferences) {
+export async function createTaskRecordTx(sql: ISql, workspaceId: string, actorId: string, input: TaskCreationInput, workflow: TaskTemplateReferences) {
   await sql`SELECT pg_advisory_xact_lock(hashtext(${workspaceId}))`;
   const key = (await sql<{ key: string }[]>`SELECT 'TASK-' || (COUNT(*) + 1)::text AS key FROM tasks WHERE workspace_id=${workspaceId}`)[0];
   if (!key || !input.title?.trim()) throw new Error('VALIDATION_ERROR');
@@ -81,7 +81,7 @@ export async function createTaskRecordTx(sql: TransactionSql, workspaceId: strin
   return { id: task.id, taskKey: key.key };
 }
 
-export async function createTaskAssigneesTx(sql: TransactionSql, workspaceId: string, taskId: string, actorId: string, assignees: TaskAssigneeInput[]) {
+export async function createTaskAssigneesTx(sql: ISql, workspaceId: string, taskId: string, actorId: string, assignees: TaskAssigneeInput[]) {
   if (assignees.filter((a) => a.is_primary).length > 1) throw new Error('VALIDATION_ERROR');
   for (const assignee of assignees) if (!(await sql<{ user_id: string }[]>`SELECT user_id FROM workspace_memberships WHERE workspace_id=${workspaceId} AND user_id=${assignee.user_id} AND status='ACTIVE'`)[0]) throw new Error('CROSS_WORKSPACE_REFERENCE');
   for (const assignee of assignees) await sql`INSERT INTO task_assignees(task_id,user_id,is_primary,assigned_by) VALUES(${taskId},${assignee.user_id},${assignee.is_primary ?? false},${actorId})`;
@@ -135,6 +135,6 @@ export async function patchTaskAssigneesTx(sql: TransactionSql, workspaceId: str
   }
 }
 
-export async function writeTaskHistoryTx(sql: TransactionSql, taskId: string, actorId: string, metadata: Record<string, unknown> = {}) {
+export async function writeTaskHistoryTx(sql: ISql, taskId: string, actorId: string, metadata: Record<string, unknown> = {}) {
   await sql`INSERT INTO task_history(task_id,actor_user_id,event_type,metadata) VALUES(${taskId},${actorId},'CREATED',${JSON.stringify(metadata)}::jsonb)`;
 }

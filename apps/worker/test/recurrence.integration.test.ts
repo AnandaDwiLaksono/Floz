@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { connect, createServer } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDatabase } from '@floz/database';
 import { generateDueOccurrence } from '../src/generate-due-occurrence.js';
@@ -175,13 +177,132 @@ describe('recurrence generation integration', () => {
     await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,generated_count,template_snapshot,created_by) VALUES(${ruleId},${ids.workspace},'Concurrent reconciliation','DAILY',1,'2026-08-29T09:00:00.000Z','UTC','2026-08-30T12:00:00.000Z',true,1,${JSON.stringify({ title: 'Concurrent reconciliation', workflow_id: ids.workflow })}::jsonb,${ids.user})`;
     const held = await claimSql.reserve();
     await held`SELECT pg_advisory_lock(hashtextextended('floz:recurrence-reconciliation', 0))`;
-    const competing = runReconciliationIteration({ sql, claimSql: competingClaimSql, now: new Date('2026-08-30T12:00:00.000Z'), batchSize: 1 });
+    const competing = runReconciliationIteration({ databaseUrl, now: new Date('2026-08-30T12:00:00.000Z'), batchSize: 1 });
     await expect(competing).resolves.toBe(0);
     await held`SELECT pg_advisory_unlock(hashtextextended('floz:recurrence-reconciliation', 0))`;
     held.release();
-    await expect(runReconciliationIteration({ sql, claimSql, now: new Date('2026-08-30T12:00:00.000Z'), batchSize: 1 })).resolves.toBe(1);
+    await expect(runReconciliationIteration({ databaseUrl, now: new Date('2026-08-30T12:00:00.000Z'), batchSize: 1 })).resolves.toBe(1);
     expect((await sql<{ count: number }[]>`SELECT COUNT(*)::int AS count FROM recurrence_occurrences WHERE recurrence_rule_id=${ruleId}`)[0].count).toBe(1);
   });
+
+  // Use a deferred gate on the real worker's COMMIT, adapting the cross-session RED probe.
+  it.each([false, true])('reconciliation lock across generation transactions; terminate owner=%s', async (terminate) => {
+    const blocker = createDatabase(databaseUrl).sql;
+    const first = randomUUID();
+    const second = randomUUID();
+    const now = new Date('2026-08-27T09:00:00.000Z');
+    const options = { now, batchSize: 2, databaseUrl };
+    const ruleIds = sql([first, second]);
+    const occurrences = async () => (await sql<{ recurrence_rule_id: string }[]>`SELECT recurrence_rule_id FROM recurrence_occurrences WHERE recurrence_rule_id IN ${ruleIds}`).map((row) => row.recurrence_rule_id).sort();
+    await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,occurrence_limit,template_snapshot,created_by) VALUES
+      (${first},${ids.workspace},'First session test','DAILY',1,'2026-08-26T09:00:00.000Z','UTC','2026-08-26T09:00:00.000Z',true,1,${JSON.stringify({ title: 'First session test', workflow_id: ids.workflow })}::jsonb,${ids.user}),
+      (${second},${ids.workspace},'Second session test','DAILY',1,'2026-08-27T09:00:00.000Z','UTC','2026-08-27T09:00:00.000Z',true,1,${JSON.stringify({ title: 'Second session test', workflow_id: ids.workflow })}::jsonb,${ids.user})`;
+    await sql`CREATE FUNCTION qa_recurrence_commit_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(719001::bigint); RETURN NEW; END; $$`;
+    await sql.unsafe(`CREATE CONSTRAINT TRIGGER qa_recurrence_commit AFTER INSERT ON recurrence_occurrences DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.recurrence_rule_id = '${second}') EXECUTE FUNCTION qa_recurrence_commit_gate()`);
+    const held = await blocker.reserve();
+    const [{ pid: blockerPid }] = await held<{ pid: number }[]>`SELECT pg_backend_pid() AS pid, pg_advisory_lock(719001::bigint)`;
+    const old = runReconciliationIteration(options).then((count) => ({ count }), (error: unknown) => ({ error }));
+    let successor: Awaited<ReturnType<typeof competingClaimSql.reserve>> | undefined;
+    try {
+      const activity = async () => (await sql<{ pid: number; query: string }[]>`SELECT pid, query FROM pg_stat_activity WHERE ${blockerPid} = ANY(pg_blocking_pids(pid))`)[0];
+      await Promise.race([
+        expect.poll(async () => (await activity())?.query ?? '', { timeout: 2000 }).toMatch(/^commit/i),
+        old.then((outcome) => { throw 'error' in outcome ? outcome.error : new Error(`Reconciliation finished early: ${outcome.count}`); })
+      ]);
+      expect(await occurrences()).toEqual([first]);
+      const [lock] = await sql<{ pid: number }[]>`
+        SELECT pid FROM pg_locks WHERE locktype='advisory' AND objsubid=1 AND granted
+          AND classid::bigint=(hashtextextended('floz:recurrence-reconciliation', 0) >> 32 & 4294967295)
+          AND objid::bigint=(hashtextextended('floz:recurrence-reconciliation', 0) & 4294967295)`;
+      await expect(runReconciliationIteration(options)).resolves.toBe(0);
+      if (terminate) {
+        expect((await sql`SELECT pg_terminate_backend(${lock.pid}, 1000) AS terminated`)[0].terminated).toBe(true);
+        expect(await sql`SELECT pid FROM pg_stat_activity WHERE pid=${lock.pid}`).toHaveLength(0);
+        successor = await competingClaimSql.reserve();
+        expect((await successor`SELECT pg_try_advisory_lock(hashtextextended('floz:recurrence-reconciliation', 0)) AS claimed`)[0].claimed).toBe(true);
+      } else {
+        expect(lock.pid).toBe((await activity()).pid);
+      }
+    } finally {
+      await held`SELECT pg_advisory_unlock(719001::bigint)`;
+      held.release();
+      await old;
+      if (successor) {
+        try { await successor`SELECT pg_advisory_unlock(hashtextextended('floz:recurrence-reconciliation', 0))`; }
+        finally { successor.release(); }
+      }
+      await blocker.end();
+      await sql`DROP TRIGGER qa_recurrence_commit ON recurrence_occurrences`;
+      await sql`DROP FUNCTION qa_recurrence_commit_gate()`;
+    }
+    if (terminate) {
+      expect(await occurrences()).toEqual([first]);
+      expect(await old).toHaveProperty('error');
+      expect(await sql`SELECT id FROM tasks WHERE recurrence_rule_id=${second}`).toHaveLength(0);
+      expect(await sql`SELECT generated_count FROM recurrence_rules WHERE id=${second}`).toEqual([{ generated_count: 0 }]);
+      await expect(runReconciliationIteration(options)).resolves.toBe(1);
+    } else {
+      expect(await old).toEqual({ count: 2 });
+    }
+    expect(await occurrences()).toEqual([first, second].sort());
+    expect(await sql`SELECT id FROM tasks WHERE recurrence_rule_id IN ${ruleIds}`).toHaveLength(2);
+    await expect(runReconciliationIteration(options)).resolves.toBe(0);
+  }, 15000);
+
+  it('recovers an ambiguous COMMIT whose PostgreSQL acknowledgement was lost', async () => {
+    const ruleId = randomUUID();
+    const now = new Date('2026-08-27T09:00:00.000Z');
+    await sql`INSERT INTO recurrence_rules(id,workspace_id,name,frequency,interval_value,start_at,timezone,next_run_at,is_active,template_snapshot,created_by) VALUES
+      (${ruleId},${ids.workspace},'Lost COMMIT response','DAILY',1,${now.toISOString()},'UTC',${now.toISOString()},true,${JSON.stringify({ title: 'Lost COMMIT response', workflow_id: ids.workflow })}::jsonb,${ids.user})`;
+    const endpoint = new URL(databaseUrl);
+    let dropped = false;
+    // PostgreSQL's CommandComplete ('C') with COMMIT proves execution before the client loses its response.
+    const server = createServer((client) => {
+      const upstream = connect(Number(endpoint.port), '127.0.0.1');
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on('error', close).on('close', close).pipe(upstream);
+      let buffer = Buffer.alloc(0);
+      upstream.on('error', close).on('close', close).on('data', (chunk: Buffer) => {
+        buffer = Buffer.concat([buffer, chunk]);
+        while (buffer.length >= 5) {
+          const size = 1 + buffer.readUInt32BE(1);
+          if (buffer.length < size) break;
+          const message = buffer.subarray(0, size);
+          buffer = buffer.subarray(size);
+          if (message[0] === 67 && message.subarray(5).toString() === 'COMMIT\0') {
+            dropped = true;
+            close();
+            return;
+          }
+          client.write(message);
+        }
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing disposable COMMIT proxy address');
+      const proxyUrl = new URL(endpoint);
+      proxyUrl.port = String(address.port);
+      await expect(runReconciliationIteration({ databaseUrl: proxyUrl.href, now, batchSize: 1 })).rejects.toThrow('Reconciliation COMMIT outcome unknown');
+      expect(dropped).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+    expect(await sql`SELECT generated_count FROM recurrence_rules WHERE id=${ruleId}`).toEqual([{ generated_count: 1 }]);
+    const key = 'floz:recurrence-reconciliation';
+    // Do not mistake a lock miss for a successful retry of the durable scan.
+    await expect.poll(async () => (await sql`SELECT EXISTS (
+      SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objsubid=1 AND granted
+        AND classid::bigint=(hashtextextended(${key},0) >> 32 & 4294967295)
+        AND objid::bigint=(hashtextextended(${key},0) & 4294967295)
+      ) AS held`)[0].held).toBe(false);
+    await expect(runReconciliationIteration({ databaseUrl, now, batchSize: 1 })).resolves.toBe(0);
+    expect(await sql`SELECT task_id FROM recurrence_occurrences WHERE recurrence_rule_id=${ruleId}`).toHaveLength(1);
+    expect(await sql`SELECT id FROM tasks WHERE recurrence_rule_id=${ruleId}`).toHaveLength(1);
+    expect(await sql`SELECT id FROM outbox_events WHERE aggregate_id=${ruleId} AND event_type='RECURRENCE_WAKEUP'`).toHaveLength(1);
+  }, 15000);
 
   it('worker ignores stopped and future-rescheduled stale wake-ups', async () => {
     const process = createRecurrenceWorker({ sql, now: () => new Date('2026-08-30T12:00:00.000Z') });
@@ -194,11 +315,12 @@ describe('recurrence generation integration', () => {
     await sql`UPDATE recurrence_rules SET is_active=false WHERE id<>${ids.catchupRule}`;
     await sql`UPDATE recurrence_rules SET is_active=true,next_run_at='2026-08-28T09:00:00.000Z',generated_count=1 WHERE id=${ids.catchupRule}`;
     const now = new Date('2026-08-31T09:00:00.000Z');
-    await expect(runReconciliationIteration({ sql, claimSql, now, batchSize: 2 })).resolves.toBe(2);
+    const reconcile = () => runReconciliationIteration({ databaseUrl, now, batchSize: 2 });
+    await expect(reconcile()).resolves.toBe(2);
     expect((await sql<{ scheduled_for: string }[]>`SELECT scheduled_for FROM recurrence_occurrences WHERE recurrence_rule_id=${ids.catchupRule} ORDER BY scheduled_for`).map((row) => row.scheduled_for)).toEqual(['2026-08-28 09:00:00+00', '2026-08-29 09:00:00+00']);
-    await expect(runReconciliationIteration({ sql, claimSql, now, batchSize: 2 })).resolves.toBe(2);
+    await expect(reconcile()).resolves.toBe(2);
     expect((await sql<{ scheduled_for: string }[]>`SELECT scheduled_for FROM recurrence_occurrences WHERE recurrence_rule_id=${ids.catchupRule} ORDER BY scheduled_for`).map((row) => row.scheduled_for)).toEqual(['2026-08-28 09:00:00+00', '2026-08-29 09:00:00+00', '2026-08-30 09:00:00+00', '2026-08-31 09:00:00+00']);
-    await expect(runReconciliationIteration({ sql, claimSql, now, batchSize: 2 })).resolves.toBe(0);
+    await expect(reconcile()).resolves.toBe(0);
   });
 
   it('suspends permanently invalid creator/target/template without advancing occurrence or progress', async () => {

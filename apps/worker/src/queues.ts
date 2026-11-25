@@ -70,3 +70,7 @@ export function createRecurrenceQueue(connection: Redis): Queue {
     defaultJobOptions: getQueuePolicy()
   });
 }
+
+export function createNotificationDueSoonQueue(connection: Redis): Queue {
+  return new Queue(QUEUES.notificationDueSoon, { connection, defaultJobOptions: getQueuePolicy() });
+}

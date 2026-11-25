@@ -1,4 +1,4 @@
-import type { Sql, TransactionSql } from 'postgres';
+import type { ISql, Sql, TransactionSql } from 'postgres';
 import { validateTaskTemplateReferences, type TaskCreationInput, type TaskAssigneeInput } from './task-core.js';
 
 export type TaskRole = 'ADMIN' | 'MANAGER' | 'MEMBER' | 'FIELD_WORKER';
@@ -23,7 +23,7 @@ export function taskVisibilitySql(sql: Sql | TransactionSql, workspaceId: string
   )`;
 }
 
-async function actorTx(sql: TransactionSql, workspaceId: string, actorId: string): Promise<TaskRole | null> {
+async function actorTx(sql: ISql, workspaceId: string, actorId: string): Promise<TaskRole | null> {
   const workspace = (await sql<{ id: string }[]>`SELECT id FROM workspaces WHERE id=${workspaceId} AND is_active FOR SHARE`)[0];
   if (!workspace) return null;
   const user = (await sql<{ id: string }[]>`SELECT id FROM users WHERE id=${actorId} AND is_active FOR SHARE`)[0];
@@ -68,7 +68,7 @@ export async function authorizeTaskTx(sql: TransactionSql, workspaceId: string, 
   return { ...task, role };
 }
 
-export async function validateTaskAssignmentTx(sql: TransactionSql, workspaceId: string, actorId: string, role: TaskRole, teamId: string | null, assignees: TaskAssigneeInput[]) {
+export async function validateTaskAssignmentTx(sql: ISql, workspaceId: string, actorId: string, role: TaskRole, teamId: string | null, assignees: TaskAssigneeInput[]) {
   // The role parameter is only a claimed role: always resolve and lock the actual membership.
   const actual = await actorTx(sql, workspaceId, actorId);
   if (!actual) throw new Error('NOT_FOUND');
@@ -88,7 +88,7 @@ export async function validateTaskAssignmentTx(sql: TransactionSql, workspaceId:
   return { role: actual };
 }
 
-export async function authorizeTaskCreateTx(sql: TransactionSql, workspaceId: string, actorId: string, input: TaskCreationInput, assignees: TaskAssigneeInput[]) {
+export async function authorizeTaskCreateTx(sql: ISql, workspaceId: string, actorId: string, input: TaskCreationInput, assignees: TaskAssigneeInput[]) {
   const role = await actorTx(sql, workspaceId, actorId);
   if (!role) throw new Error('NOT_FOUND');
   if (role === 'FIELD_WORKER') throw new Error('FORBIDDEN');

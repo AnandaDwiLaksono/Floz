@@ -1,13 +1,13 @@
-import { randomUUID } from 'node:crypto';
+
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { Worker } from 'bullmq';
+import { Worker, type Queue } from 'bullmq';
 import { parseWorkerEnv } from '@floz/config';
 import { claimOutboxBatch, createAssignmentNotifications, createDatabase, markOutboxDispatched, markOutboxRetry } from '@floz/database';
 import { createLogger, sanitizeError } from '@floz/observability';
 import { dispatchOutboxBatch } from './outbox-dispatcher.js';
 import { createRecurrenceWorker, createNotificationDueSoonWorker } from './recurrence-worker.js';
-import { createRecurrenceQueue, createRedisConnection, QUEUES } from './queues.js';
+import { createNotificationDueSoonQueue, createRecurrenceQueue, createRedisConnection, QUEUES } from './queues.js';
 import { startReconciliationLoop } from './reconciliation.js';
 import { createWorkerShutdownCoordinator, memoizeBullWorkerClose } from './worker-shutdown.js';
 import { createWorkerHeartbeat } from './worker-health.js';
@@ -15,7 +15,7 @@ import { createWorkerHeartbeat } from './worker-health.js';
 type Closeable = { close(force?: boolean): Promise<unknown> };
 type DatabaseOwner = { end(): Promise<unknown> };
 type AdvisoryOwner = { release(): Promise<void> };
-type Connection = { close?(): Promise<unknown>; quit?(): Promise<unknown> };
+type Connection = { status?: string; close?(): Promise<unknown>; quit?(): Promise<unknown> };
 type Loop = { requestStop(): void; completed(): Promise<void> };
 type WorkerEnv = ReturnType<typeof parseWorkerEnv>;
 type Logger = ReturnType<typeof createLogger>;
@@ -31,10 +31,11 @@ export type WorkerRuntimeDeps = {
   heartbeat?: { stopping(): Promise<void>; initialize(): Promise<void>; remove(): Promise<void>; progress?(active?: boolean): Promise<void> };
   createConnection?: (env: WorkerEnv) => Connection;
   createQueue?: (connection: Connection) => Closeable;
+
   createWorker?: (connection: Connection, concurrency: number) => Closeable;
   createWorkers?: (connection: Connection, concurrency: number) => { workers: Closeable[]; database: DatabaseOwner };
   startDispatcher?: (queue: Closeable) => { loop: Loop; database: DatabaseOwner } | (() => Promise<void>);
-  startReconciliation?: () => { loop: Loop; databases: [DatabaseOwner, DatabaseOwner]; advisory?: AdvisoryOwner } | (() => Promise<void>);
+  startReconciliation?: () => { loop: Loop; databases: DatabaseOwner[]; advisory?: AdvisoryOwner } | (() => Promise<void>);
 };
 
 const controlledLoop = (run: (signal: AbortSignal) => Promise<void>): Loop => {
@@ -51,6 +52,7 @@ export async function startWorkerRuntime(deps: WorkerRuntimeDeps = {}) {
   const databaseUrl = process.env.DATABASE_URL;
   const connection: Connection = (deps.createConnection ?? createRedisConnection)(env);
   const queue = (deps.createQueue ?? ((value: Connection) => createRecurrenceQueue(value as never)))(connection);
+  const notificationQueue = deps.createQueue || deps.startDispatcher ? undefined : createNotificationDueSoonQueue(connection as never);
   const workerOwner = deps.createWorkers
     ? deps.createWorkers(connection, env.WORKER_CONCURRENCY)
     : deps.createWorker
@@ -63,12 +65,24 @@ export async function startWorkerRuntime(deps: WorkerRuntimeDeps = {}) {
   const dispatcherFactory = deps.startDispatcher ?? ((value: Closeable) => {
     if (!databaseUrl) throw new Error('DATABASE_URL is required');
     const { db, sql } = createDatabase(databaseUrl);
-    const claimToken = randomUUID();
+    // ioredis can replay an unacknowledged command. Never accumulate unbounded sends or ACK after the deadline.
+    let pendingAdd: Promise<unknown> | undefined;
+    const add = async (queue: Pick<Queue, 'add'>, ...args: Parameters<Queue['add']>) => {
+      if (pendingAdd || (connection.status !== undefined && connection.status !== 'ready')) throw new Error('Redis queue is not ready');
+      const deadline = new AbortController();
+      const send = queue.add(...args).finally(() => { pendingAdd = undefined; });
+      pendingAdd = send;
+      try {
+        return await Promise.race([send, delay(5000, undefined, { signal: deadline.signal }).then(() => { throw new Error('Redis enqueue timed out'); })]);
+      } finally { deadline.abort(); }
+    };
     const loop = controlledLoop(async (signal) => {
       while (!signal.aborted) {
         await heartbeat.progress?.(true);
         await dispatchOutboxBatch({
-          db: sql, queue: value as never, claimToken, claim: claimOutboxBatch, markDispatched: markOutboxDispatched, markRetry: markOutboxRetry,
+          db: sql, queue: { add: (...args) => add(value as Queue, ...args) },
+          notificationQueue: notificationQueue && { add: (...args) => add(notificationQueue, ...args) },
+          claim: claimOutboxBatch, markDispatched: markOutboxDispatched, markRetry: markOutboxRetry,
           createAssignmentNotifications: async (_sql, payload) => {
             await db.transaction(async (tx) => { await createAssignmentNotifications(tx, payload); });
           },
@@ -84,11 +98,9 @@ export async function startWorkerRuntime(deps: WorkerRuntimeDeps = {}) {
   const dispatcherOwner = typeof dispatcherResult === 'function' ? { loop: (() => { let done: Promise<void> | undefined; const stop = () => done ??= dispatcherResult(); return { requestStop: () => void stop(), completed: stop }; })(), database: { end: async () => undefined } } : dispatcherResult;
   const reconciliationFactory = deps.startReconciliation ?? (() => {
     if (!databaseUrl) throw new Error('DATABASE_URL is required');
-    const { sql } = createDatabase(databaseUrl);
-    const { sql: claimSql } = createDatabase(databaseUrl);
     let stop: Promise<void> | undefined;
-    const stopLoop = startReconciliationLoop({ sql, claimSql, intervalMs: env.RECURRENCE_RECONCILIATION_INTERVAL_MS, batchSize: env.RECURRENCE_RECONCILIATION_BATCH_SIZE, onError: (error) => logger.error({ err: sanitizeError(error), event: 'reconciliation.failed' }, 'recurrence reconciliation failed'), databaseUrl, progress: (active) => heartbeat.progress?.(active) });
-    return { loop: { requestStop: () => { stop ??= stopLoop(); }, completed: () => stop ?? Promise.resolve() }, databases: [sql, claimSql] };
+    const stopLoop = startReconciliationLoop({ intervalMs: env.RECURRENCE_RECONCILIATION_INTERVAL_MS, batchSize: env.RECURRENCE_RECONCILIATION_BATCH_SIZE, onError: (error) => logger.error({ err: sanitizeError(error), event: 'reconciliation.failed' }, 'recurrence reconciliation failed'), databaseUrl, progress: (active) => heartbeat.progress?.(active) });
+    return { loop: { requestStop: () => { stop ??= stopLoop(); }, completed: () => stop ?? Promise.resolve() }, databases: [] };
   });
   const reconciliationResult = reconciliationFactory();
   const reconciliationOwner = typeof reconciliationResult === 'function' ? { loop: (() => { let done: Promise<void> | undefined; const stop = () => done ??= reconciliationResult(); return { requestStop: () => void stop(), completed: stop }; })(), databases: [] as DatabaseOwner[] } : reconciliationResult;
@@ -101,7 +113,11 @@ export async function startWorkerRuntime(deps: WorkerRuntimeDeps = {}) {
     requestLoopStops: () => { for (const loop of loops) loop.requestStop(); },
     waitForLoops: () => Promise.allSettled(loops.map((loop) => loop.completed())).then(() => undefined),
     closeWorkers: () => Promise.allSettled(closeWorkers.map((close) => close())).then((results) => { const failed = results.find((result) => result.status === 'rejected'); if (failed?.status === 'rejected') throw failed.reason; }),
-    closeQueues: () => queue.close(false).then(() => undefined),
+    closeQueues: async () => {
+      const results = await Promise.allSettled([queue.close(false), notificationQueue?.close()]);
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    },
     releaseAdvisoryLocks: () => ('advisory' in reconciliationOwner ? reconciliationOwner.advisory?.release() : undefined) ?? reconciliationOwner.loop.completed(),
     closeDatabaseOwners: async () => { const results = await Promise.allSettled(databases.map((database) => database.end())); await heartbeat.remove(); const failed = results.find((result) => result.status === 'rejected'); if (failed?.status === 'rejected') throw failed.reason; },
     closeRedis: () => Promise.resolve(connection.quit?.() ?? connection.close?.()).then(() => undefined),

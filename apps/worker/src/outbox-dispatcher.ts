@@ -1,14 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import type { Queue } from 'bullmq';
-import { createPhase10Notification, type createAssignmentNotifications } from '@floz/database';
-import { buildWakeupJobId } from './queues.js';
+import { createPhase10Notification, type createAssignmentNotifications, type claimOutboxBatch, type markOutboxDispatched, type markOutboxRetry } from '@floz/database';
+import { buildDueSoonWakeupJobId, buildWakeupJobId } from './queues.js';
 
 type Db = Sql | TransactionSql;
-type OutboxEvent = { id: string; workspace_id: string; aggregate_id: string; event_type: string; payload: Record<string, unknown>; available_at: Date; attempt_count: number; claimed_by: string; claimed_until: Date };
-type Claim = (db: Db, input: { claimToken: string; now: Date; leaseMs: number; limit: number }) => Promise<OutboxEvent[]>;
-type MarkDispatched = (db: Db, input: { id: string; claimToken: string; now: Date }) => Promise<boolean>;
-type MarkRetry = (db: Db, input: { id: string; claimToken: string; availableAt: Date; now: Date }) => Promise<boolean>;
+
 
 export async function dispatchOutboxBatch(input: {
   db: Db;
@@ -19,17 +16,19 @@ export async function dispatchOutboxBatch(input: {
   leaseMs?: number;
   limit?: number;
   retryDelayMs?: number;
-  claim: Claim;
-  markDispatched: MarkDispatched;
-  markRetry: MarkRetry;
+  claim: typeof claimOutboxBatch;
+  markDispatched: typeof markOutboxDispatched;
+  markRetry: typeof markOutboxRetry;
   createAssignmentNotifications?: (tx: Db, payload: Parameters<typeof createAssignmentNotifications>[1]) => Promise<void>;
   onError?: (error: unknown, eventId: string) => void;
 }) {
-  const now = input.now ?? new Date();
   const claimToken = input.claimToken ?? randomUUID();
-  const rows = await input.claim(input.db, { claimToken, now, leaseMs: input.leaseMs ?? 30_000, limit: input.limit ?? 50 });
+  const leaseMs = input.leaseMs ?? 30_000;
+  const started = performance.now();
+  const rows = await input.claim(input.db, { claimToken, now: input.now, leaseMs, limit: input.limit ?? 50 });
   let dispatched = 0;
   for (const row of rows) {
+    if (!input.now && performance.now() - started >= leaseMs) break;
     try {
       if (row.event_type === 'task.assigned') {
         if (!input.createAssignmentNotifications) throw new Error('Assignment notification handler is required');
@@ -44,13 +43,13 @@ export async function dispatchOutboxBatch(input: {
           await input.createAssignmentNotifications(input.db, payload);
         }
       } else if (row.event_type === 'task.due_changed') {
-        if (input.notificationQueue && row.payload.dueAt) {
+        if (row.payload.dueAt) {
           const dueTime = new Date(row.payload.dueAt as string).getTime();
           const targetTime = dueTime - 24 * 60 * 60 * 1000;
-          const nowMs = now.getTime();
+          const nowMs = (input.now ?? new Date()).getTime();
           
           if (dueTime > nowMs) {
-             const { buildDueSoonWakeupJobId } = await import('./queues.js');
+             if (!input.notificationQueue) throw new Error('Due soon notification queue is required');
              const jobId = buildDueSoonWakeupJobId(row.payload.taskId as string, row.payload.dueVersion as number);
              if (targetTime <= nowMs) {
                await input.notificationQueue.add('due-soon', row.payload, { jobId });
@@ -131,10 +130,10 @@ export async function dispatchOutboxBatch(input: {
         await input.queue.add('wake', row.payload, { jobId: buildWakeupJobId({ recurrenceRuleId, scheduledFor }) });
       }
       
-      if (await input.markDispatched(input.db, { id: row.id, claimToken, now })) dispatched++;
+      if (await input.markDispatched(input.db, { id: row.id, claimToken, now: input.now })) dispatched++;
     } catch (error) {
       input.onError?.(error, row.id);
-      await input.markRetry(input.db, { id: row.id, claimToken, now, availableAt: new Date(now.getTime() + (input.retryDelayMs ?? 5000)) });
+      await input.markRetry(input.db, { id: row.id, claimToken, now: input.now, retryDelayMs: input.retryDelayMs ?? 5000 });
     }
   }
   return dispatched;

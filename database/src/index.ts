@@ -1,5 +1,5 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
+import postgres, { type ReservedSql } from 'postgres';
 import { normalizePostgresTls, type NodeEnv } from '@floz/config';
 import * as schema from './schema.js';
 
@@ -13,6 +13,7 @@ export type CreateDatabaseOptions = {
   ssl?: boolean | 'require' | 'allow' | 'prefer' | 'verify-full' | Record<string, unknown>;
   nodeEnv?: string;
   dbSsl?: string;
+  onSessionClose?: () => void;
 };
 
 export function createDatabase(url: string, options?: CreateDatabaseOptions) {
@@ -43,14 +44,18 @@ export function createDatabase(url: string, options?: CreateDatabaseOptions) {
   const client = postgres(url, {
     max: options?.max ?? 1,
     connect_timeout: options?.connect_timeout ?? 5,
-    idle_timeout: options?.idle_timeout ?? 20,
+    idle_timeout: options?.onSessionClose ? 0 : options?.idle_timeout ?? 20,
+    ...(options?.onSessionClose && { max_lifetime: null, onclose: options.onSessionClose }),
     connection: {
       statement_timeout: 10000,
       lock_timeout: 3000
     },
     ssl: effectiveSsl as boolean | 'require' | 'allow' | 'prefer' | 'verify-full' | object | undefined
   });
-  return { db: drizzle(client, { schema }), sql: client };
+  const db = drizzle(client, { schema });
+  const bindSession = (session: ReservedSql): Pick<DatabaseClient, 'select' | 'execute'> =>
+    drizzle(Object.assign(session, { options: client.options }), { schema });
+  return { db, sql: client, bindSession };
 }
 
 export * from './schema.js';

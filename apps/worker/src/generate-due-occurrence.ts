@@ -1,4 +1,4 @@
-import type { Sql } from 'postgres';
+import type { ISql, Sql } from 'postgres';
 import { resolveNextOccurrence, resolveSnapshotDueAt } from '@floz/domain';
 import { authorizeTaskCreateTx, createTaskAssigneesTx, createTaskRecordTx, validateTaskTemplateReferences, writeTaskHistoryTx } from '@floz/database';
 
@@ -6,14 +6,18 @@ type Rule = { id: string; workspace_id: string; frequency: 'DAILY' | 'WEEKLY' | 
 export type GenerateDueOccurrenceInput = { sql: Sql; recurrenceRuleId: string; now: Date };
 
 export async function generateDueOccurrence(input: GenerateDueOccurrenceInput): Promise<'generated' | 'noop'> {
-  return input.sql.begin(async (sql) => {
+  return input.sql.begin((sql) => generateDueOccurrenceTx({ ...input, sql, savepoint: (run) => sql.savepoint(run) }));
+}
+
+export async function generateDueOccurrenceTx(input: Omit<GenerateDueOccurrenceInput, 'sql'> & { sql: ISql; savepoint: (run: (sql: ISql) => Promise<void>) => Promise<void> }): Promise<'generated' | 'noop'> {
+    const { sql } = input;
     const rule = (await sql<Rule[]>`SELECT * FROM recurrence_rules WHERE id=${input.recurrenceRuleId} FOR UPDATE`)[0];
     if (!rule?.is_active || !rule.next_run_at) return 'noop';
     const scheduledFor = new Date(rule.next_run_at);
     if (scheduledFor > input.now) return 'noop';
     const template = rule.template_snapshot;
     try {
-      await sql.savepoint(async (taskSql) => {
+      await input.savepoint(async (taskSql) => {
         const references = { workflow_id: typeof template.workflow_id === 'string' ? template.workflow_id : undefined, status_id: typeof template.status_id === 'string' ? template.status_id : undefined, team_id: typeof template.team_id === 'string' ? template.team_id : null };
         if (typeof template.title !== 'string' || !template.title.trim() || (template.assignee_ids !== undefined && (!Array.isArray(template.assignee_ids) || template.assignee_ids.some(value => typeof value !== 'string')))) throw new Error('VALIDATION_ERROR');
         const assignees = (template.assignee_ids ?? [] as string[]).map((user_id: string) => ({ user_id, is_primary: user_id === template.primary_assignee_id }));
@@ -38,5 +42,4 @@ export async function generateDueOccurrence(input: GenerateDueOccurrenceInput): 
     await sql`UPDATE recurrence_rules SET generated_count=generated_count+1,next_run_at=${nextRunAt?.toISOString() ?? null},updated_at=NOW() WHERE id=${rule.id}`;
     if (nextRunAt) await sql`INSERT INTO outbox_events(workspace_id,aggregate_type,aggregate_id,event_type,payload,available_at) VALUES(${rule.workspace_id},'recurrence_rule',${rule.id},'RECURRENCE_WAKEUP',${JSON.stringify({ recurrence_rule_id: rule.id })}::jsonb,${nextRunAt.toISOString()})`;
     return 'generated';
-  });
 }

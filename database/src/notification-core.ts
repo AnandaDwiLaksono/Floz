@@ -57,7 +57,7 @@ export async function createAssignmentNotifications(
 }
 
 export async function createDueSoonNotifications(
-  tx: Tx,
+  tx: Pick<Tx, 'select' | 'execute'>,
   params: { workspaceId: string; taskId: string; expectedDueVersion: number; now?: Date }
 ) {
   const taskData = await tx.select({
@@ -78,8 +78,9 @@ export async function createDueSoonNotifications(
   if (!taskData || taskData.deletedAt !== null || taskData.dueAt === null || taskData.dueVersion !== params.expectedDueVersion) return;
   if (taskData.isTerminal || taskData.category === 'COMPLETED' || taskData.category === 'CANCELLED') return;
   
-  const now = params.now ?? new Date();
-  if (now >= new Date(taskData.dueAt as Date)) return;
+  const now = (params.now ?? new Date()).getTime();
+  const dueAt = new Date(taskData.dueAt).getTime();
+  if (now < dueAt - 86_400_000 || now >= dueAt) return;
 
   const assignees = await tx.select({ userId: taskAssignees.userId })
     .from(taskAssignees)
@@ -109,7 +110,7 @@ export async function createDueSoonNotifications(
 }
 
 export async function createOverdueNotifications(
-  tx: Tx,
+  tx: Pick<Tx, 'select' | 'execute'>,
   params: { workspaceId: string; taskId: string; expectedDueVersion: number; now?: Date }
 ) {
   const taskData = await tx.select({

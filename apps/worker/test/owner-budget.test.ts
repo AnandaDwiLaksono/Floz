@@ -17,7 +17,7 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
     expect(() => parseWorkerEnv({ NODE_ENV: 'test', DB_POOL_MAX: '2' })).toThrow();
   });
 
-  it('proves exactly 4 persistent PostgreSQL pool instances are constructed during Worker runtime startup', async () => {
+  it('constructs two persistent PostgreSQL owners and one private reconciliation session at startup', async () => {
     let workerCreatedDatabases = 0;
 
     const createDatabaseSpy = vi.spyOn(databaseModule, 'createDatabase').mockImplementation(() => {
@@ -26,11 +26,9 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
         db: {} as unknown as databaseModule.DatabaseClient,
         sql: {
           end: vi.fn().mockResolvedValue(undefined),
-          reserve: vi.fn().mockResolvedValue({
-            release: vi.fn(),
-            end: vi.fn().mockResolvedValue(undefined)
-          })
-        } as unknown as ReturnType<typeof databaseModule.createDatabase>['sql']
+          reserve: vi.fn().mockResolvedValue(async () => [{ claimed: false }])
+        } as unknown as ReturnType<typeof databaseModule.createDatabase>['sql'],
+        bindSession: vi.fn(),
       };
     });
 
@@ -45,8 +43,8 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
         createQueue: () => ({ close: vi.fn().mockResolvedValue(undefined) })
       });
 
-      // 1 pool in worker handler + 1 pool in dispatcher + 2 pools in reconciliation (sql + claimSql) = 4
-      expect(workerCreatedDatabases).toBe(4);
+      expect(workerCreatedDatabases).toBe(3);
+      expect(createDatabaseSpy.mock.calls.filter(([, options]) => options?.onSessionClose)).toHaveLength(1);
 
       await runtime.stop();
     } finally {
@@ -61,17 +59,17 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
 
   it('verifies the approved PostgreSQL connection budget totals', () => {
     const apiPersistentSlots = 2;
-    const workerPersistentSlots = 4;
-    const workerTransientRuntimeSlots = 2;
+    const workerPersistentSlots = 2;
+    const workerTransientRuntimeSlots = 2; // One reconciliation session and one due-soon job lane.
     const normalRuntimeTotal = apiPersistentSlots + workerPersistentSlots + workerTransientRuntimeSlots;
-    expect(normalRuntimeTotal).toBe(8);
+    expect(normalRuntimeTotal).toBe(6);
 
     const readinessSlots = 1;
     const runtimePlusReadinessTotal = normalRuntimeTotal + readinessSlots;
-    expect(runtimePlusReadinessTotal).toBe(9);
+    expect(runtimePlusReadinessTotal).toBe(7);
 
     const maintenanceSlots = 2;
     const maintenanceCeiling = runtimePlusReadinessTotal + maintenanceSlots;
-    expect(maintenanceCeiling).toBe(11);
+    expect(maintenanceCeiling).toBe(9);
   });
 });

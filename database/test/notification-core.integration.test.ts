@@ -108,9 +108,15 @@ describe.skipIf(!databaseUrl)('notification core integration', () => {
     let notifs = await sql`SELECT * FROM notifications WHERE workspace_id=${workspaceId} AND entity_id=${taskId}`;
     expect(notifs.length).toBe(0);
 
-    // 2. Correct expectedDueVersion -> 1 notification
+    const opensAt = new Date(futureDue).getTime() - 86_400_000;
+    for (const now of [new Date(opensAt - 1), new Date(futureDue), new Date(new Date(futureDue).getTime() + 1)]) {
+      await db.transaction((tx) => createDueSoonNotifications(tx, { workspaceId, taskId, expectedDueVersion: 1, now }));
+      expect(await sql`SELECT id FROM notifications WHERE workspace_id=${workspaceId} AND entity_id=${taskId}`).toHaveLength(0);
+    }
+
+    // 2. Correct expectedDueVersion at the opening boundary -> 1 notification
     await db.transaction(async (tx) => {
-      await createDueSoonNotifications(tx, { workspaceId, taskId, expectedDueVersion: 1 });
+      await createDueSoonNotifications(tx, { workspaceId, taskId, expectedDueVersion: 1, now: new Date(opensAt) });
     });
     notifs = await sql`SELECT * FROM notifications WHERE workspace_id=${workspaceId} AND entity_id=${taskId}`;
     expect(notifs.length).toBe(1);

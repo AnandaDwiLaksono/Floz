@@ -1,8 +1,19 @@
 import { randomUUID } from 'node:crypto';
+
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createDatabase } from '@floz/database';
+import { createDatabase, patchTaskRecordTx } from '@floz/database';
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
+import { parseWorkerEnv } from '@floz/config';
+import { startWorkerRuntime } from '../src/main.js';
+import { QUEUES } from '../src/queues.js';
+import { createWorkerHeartbeat } from '../src/worker-health.js';
 import { runReconciliationIteration } from '../src/reconciliation.js';
 import { createNotificationDueSoonWorker } from '../src/recurrence-worker.js';
+import { getE2eEnvironment } from '../../web/e2e-environment';
 
 const databaseUrl = process.env.DATABASE_URL;
 const describeIntegration = databaseUrl ? describe : describe.skip;
@@ -11,7 +22,6 @@ const reconciliationNow = new Date('2026-08-30T12:00:00.000Z');
 describeIntegration('notification worker and reconciliation integration', () => {
   if (!databaseUrl) return;
   const { sql } = createDatabase(databaseUrl);
-  const { sql: claimSql } = createDatabase(databaseUrl);
 
   const ids = {
     user: randomUUID(),
@@ -65,7 +75,6 @@ describeIntegration('notification worker and reconciliation integration', () => 
 
   afterAll(async () => {
     await sql`TRUNCATE team_memberships, teams, workspace_memberships, workspaces, roles, sessions, accounts, users, verifications, task_history, task_assignees, tasks, workflow_transitions, task_statuses, workflows, outbox_events, recurrence_idempotency_keys, recurrence_occurrences, recurrence_rules, notification_dedup_ledger, notifications, notification_preferences RESTART IDENTITY CASCADE`;
-    await claimSql.end();
     await sql.end();
   });
 
@@ -100,13 +109,8 @@ describeIntegration('notification worker and reconciliation integration', () => 
 
   it('reconciliation generates due soon and overdue notifications with ledger entries', async () => {
     const now = reconciliationNow;
-    await runReconciliationIteration({
-      sql,
-      claimSql,
-      now,
-      batchSize: 50,
-      databaseUrl
-    });
+    const reconcile = () => runReconciliationIteration({ now, batchSize: 50, databaseUrl });
+    await reconcile();
 
     // Check due soon task notification
     const dueSoonNotifs = await sql<{ id: string; type: string; user_id: string }[]>`
@@ -139,13 +143,7 @@ describeIntegration('notification worker and reconciliation integration', () => 
     expect(dedupKeys).toContain(`overdue:${ids.workspace}:${ids.overdueTask}:${ids.assignee}:1`);
 
     // Run reconciliation again -> no duplicate notifications created
-    await runReconciliationIteration({
-      sql,
-      claimSql,
-      now,
-      batchSize: 50,
-      databaseUrl
-    });
+    await reconcile();
 
     const dueSoonNotifsAfter = await sql<{ id: string }[]>`
       SELECT id FROM notifications WHERE entity_id = ${ids.dueSoonTask}
@@ -157,4 +155,57 @@ describeIntegration('notification worker and reconciliation integration', () => 
     `;
     expect(overdueNotifsAfter).toHaveLength(1);
   });
+
+  it('drains more than one batch of each reminder without duplicates', async () => {
+    const count = 3;
+    const taskIds = [];
+    for (const hours of [-2, 2]) {
+      for (let i = 0; i < count; i++) {
+        const id = randomUUID();
+        taskIds.push(id);
+        const dueAt = new Date(reconciliationNow.getTime() + hours * 3600000);
+        await sql`INSERT INTO tasks(id,workspace_id,task_key,title,workflow_id,status_id,creator_id,due_at,due_version)
+          VALUES(${id},${ids.workspace},${`BACKLOG-${hours}-${i}`},'Reminder backlog',${ids.workflow},${ids.openStatus},${ids.user},${dueAt.toISOString()},1)`;
+        await sql`INSERT INTO task_assignees(task_id,user_id,assigned_by) VALUES(${id},${ids.assignee},${ids.user})`;
+      }
+    }
+    for (let i = 0; i <= count; i++) {
+      await runReconciliationIteration({ now: reconciliationNow, batchSize: 1, databaseUrl });
+    }
+    expect(await sql`SELECT type, count(*)::int AS count FROM notifications WHERE entity_id IN ${sql(taskIds)} AND user_id=${ids.assignee} GROUP BY type ORDER BY type`)
+      .toEqual([{ type: 'TASK_DUE_SOON', count }, { type: 'TASK_OVERDUE', count }]);
+  }, 15000);
+
+  it('default runtime schedules a due date change and delivers one reminder', async () => {
+    const { REDIS_URL: redisUrl } = getE2eEnvironment({ ...process.env,
+      PLAYWRIGHT_API_URL: 'http://127.0.0.1:19001/api/v1', PLAYWRIGHT_TEST_BASE_URL: 'http://127.0.0.1:19002',
+      BETTER_AUTH_SECRET: 'disposable-worker-tests-not-a-credential' });
+    const connection = new Redis(redisUrl, { maxRetriesPerRequest: null });
+    const queue = new Queue(QUEUES.notificationDueSoon, { connection });
+    const env = parseWorkerEnv({ NODE_ENV: 'test', DATABASE_URL: databaseUrl, REDIS_URL: redisUrl, LOG_LEVEL: 'fatal' });
+    const directory = await mkdtemp(join(tmpdir(), 'floz-p134-worker-'));
+    const heartbeat = await createWorkerHeartbeat({ directory });
+    const runtime = await startWorkerRuntime({ env, heartbeat });
+    const taskId = ids.dueSoonTask;
+    try {
+      const dueAt = new Date(Date.now() + 86_400_000 + 6_000);
+      await sql.begin(async (tx) => {
+        const [task] = await tx<{ version: number }[]>`SELECT version FROM tasks WHERE id=${taskId}`;
+        await patchTaskRecordTx(tx, ids.workspace, ids.user, taskId, { version: task.version, due_at: dueAt.toISOString() });
+      });
+      await expect.poll(async () => (await queue.getDelayed()).filter((job) => job.data.taskId === taskId).length, { timeout: 4500 }).toBe(1);
+      const [job] = (await queue.getDelayed()).filter((item) => item.data.taskId === taskId);
+      expect(job.data).toMatchObject({ workspaceId: ids.workspace, taskId, dueVersion: 2 });
+      expect(Math.abs(job.timestamp + job.delay - (dueAt.getTime() - 86400000))).toBeLessThan(1000);
+      await sql`DELETE FROM notifications WHERE entity_id=${taskId}`;
+      await expect.poll(async () => (await sql`SELECT user_id FROM notifications WHERE entity_id=${taskId} AND type='TASK_DUE_SOON'`).map((row) => row.user_id), { timeout: 8000 }).toEqual([ids.assignee]);
+      expect(await sql`SELECT dedup_key FROM notification_dedup_ledger WHERE workspace_id=${ids.workspace} AND dedup_key=${`due-soon:${ids.workspace}:${taskId}:${ids.assignee}:2`}`).toHaveLength(1);
+    } finally {
+      await runtime.stop();
+      await queue.close();
+      await connection.quit();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 20000);
+
 });
