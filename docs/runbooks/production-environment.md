@@ -8,7 +8,7 @@ Scope: Phase 13.4 B1 environment contract and B3/R09 Web build configuration. No
 
 `infra/.env.production.example` is a blank-secret manifest, not a runnable production environment. `infra/docker-compose.yml` explicitly selects each container's environment; host interpolation does not implicitly inject other keys. Use an explicitly selected operator-owned env file/runtime secret manager; never commit it or print `docker compose config` with real values. API/Worker do not automatically load their example files. Next has its own environment loading; never copy server credentials into Web env files. Nested `.env`/`.env.*` files are excluded from Docker context.
 
-No actual domains, sender ownership, provider accounts, credentials or target reachability are established by this document. Examples use reserved `example.com`. Vercel remains primary Web hosting; Docker Web remains a compatibility artifact. No topology change is made. Provisioning/approval of real origins, Resend sender/domain, direct DB endpoint, provider quotas and TLS is an operator gate, not something string validation proves.
+Examples use reserved `example.com`. Vercel hosts Web; Oracle A1 ARM64 hosts backend only. Docker Web is an optional compatibility artifact. Actual domains, Resend sender, database endpoints, quotas and TLS remain operator gates. See [ADR-004](../decisions/ADR-004-vercel-oracle-deployment-topology.md).
 
 ## Matrix
 
@@ -17,7 +17,9 @@ R = required in production; O = optional/default; C = conditional operator utili
 | Variable | Consumer | Requirement / default | Stage | Sensitivity | Validation / source and Compose mapping |
 |---|---|---|---|---|---|
 | NODE_ENV | API, Worker, DB, migrator, Web | R explicit `production` in deployment; parser defaults development | Build/runtime per process | Public | enum development/test/production; Compose fixed production |
-| DATABASE_URL | API, Worker, DB; migrator separately | R; parser optional only outside production, actual DB operations still need it | Runtime | Secret, may contain credentials | URL; production TLS normalizer rejects localhost/insecure modes/DB_SSL=false; verified certificate + hostname at client. Compose API/Worker/migrator select same interpolation key; runner must receive direct/session-affine endpoint in operator invocation, never transaction pooler (R11 unchanged) |
+| DATABASE_URL | API | R | Runtime | Secret | Verified production TLS; API-only Compose interpolation |
+| WORKER_DATABASE_URL, MIGRATOR_DATABASE_URL | Worker, migrator respectively | R | Runtime | Secret | Same logical database as API, direct/session-affine endpoints, never transaction pooling. Compose maps each to its consumer's DATABASE_URL; verify affinity operationally |
+| API_IMAGE, WORKER_IMAGE, MIGRATOR_IMAGE | Oracle release / Compose | R | Release | Public identifier | Reviewed GHCR `@sha256:` digests with Linux ARM64 artifacts; no builds or mutable tags on host |
 | BETTER_AUTH_SECRET | API AuthService | R >=32 characters, >=8 unique characters | Runtime | Secret | parseApiEnv length/diversity check; generate from >=32 random bytes operationally, never use template/test strings; API only |
 | BETTER_AUTH_URL | API AuthService | R HTTPS public API base | Runtime | Public URL | URL + existing HTTPS guard; Compose API only; not the Web origin |
 | ALLOWED_ORIGINS | API CORS/cookie guards/auth | R canonical exact approved Web origin list | Runtime | Public | comma-separated HTTPS origins, no localhost, wildcard/null, credentials, path/query/hash; API only |
@@ -31,7 +33,8 @@ R = required in production; O = optional/default; C = conditional operator utili
 | RESEND_API_KEY | API ResendEmailAdapter | R for implemented registration, resend verification, invitations | Runtime only | Secret | nonempty string, no whitespace; fail startup rather than first send; API-only required Compose interpolation. Provider validates key/permissions operationally; do not hardcode provider key format |
 | EMAIL_FROM | API ResendEmailAdapter | R public mailbox, optionally `Floz <mailbox>` | Runtime | Non-secret sender identity | syntactically valid mailbox, no CR/LF, no localhost/.localhost/.local domain; API-only required mapping. Resend verified domain/sender authorization is a separate operational gate |
 | APP_URL | API registration/resend/invitation links | R approved public Web origin | Runtime | Public | exact canonical non-local HTTPS origin, no trailing slash/credentials/path/query/hash/whitespace/list, must belong to ALLOWED_ORIGINS; consumers append route paths literally. API-only required mapping |
-| NEXT_PUBLIC_API_URL | Web browser API client | R public HTTPS API origin for production artifact | Build-time public | Public only | parseWebEnv production build gate: exact canonical public HTTPS origin, no credentials/path/query/hash, localhost/private/reserved host. Compose build.args passes this single public key to Docker build-stage ARG/ENV before next build; no Web runtime mapping. Vercel value must be set before build; never Docker internal hostname |
+| NEXT_PUBLIC_API_URL | Web browser API client | R public HTTPS API origin for production artifact | Build-time public | Public only | `parseWebEnv` requires exact canonical public HTTPS origin. Set in Vercel or pass the optional Docker build argument. No Oracle Compose or Web runtime mapping |
+| FLOZ_NEXT_STANDALONE | Optional Docker Web build | C `1` in Docker only | Build | Public | Leave unset on Vercel; E2E custom-dist behavior unchanged |
 | REDIS_URL | Worker + explicit diagnostics | R explicit production value; local default redis://localhost:6379 | Runtime | Secret, may contain credentials | URL; rediss:// or redis:// plus REDIS_TLS=true; client enforces verified TLS. Compose Worker only |
 | REDIS_TLS | Worker Redis client | O tri-state; Compose defaults true | Runtime | Public | enum true/false; false contradicting rediss:// rejected; plaintext production rejected. true mapping supports existing redis:// upgrade contract, no network change |
 | WORKER_CONCURRENCY | Worker | O 1; forced 1 | Runtime | Public | positive integer input; unchanged approved concurrency ceiling; no Compose override |
@@ -46,20 +49,21 @@ R = required in production; O = optional/default; C = conditional operator utili
 
 ## Operator-only external services (not injected into API/Web/Worker)
 
-Source: `infra/backup/backup.mjs`, `retention.mjs`, `restore-fixture.mjs`. Inventory only; backup provisioning/scheduling/restore changes are outside B1. These utilities do not use central API validation.
+See [backup and recovery](backup-recovery.md) for separate environment files, scheduled R2 operation and isolated restore. Existing fixture variables below remain for controlled acceptance only where noted.
 
 | Variable | Consumer | Requirement | Stage | Sensitivity | Existing validation/source |
 |---|---|---|---|---|---|
-| DATABASE_URL | backup/restore source | C source DB | Runtime utility | Secret | backup URL + verified libpq TLS; never Web |
+| DATABASE_URL | backup source; legacy restore fixture | C source DB | Runtime utility | Secret | R2 backup requires verified libpq TLS and explicit CA; never Web |
+| BACKUP_IMAGE, BACKUP_MODE | systemd; backup/restore CLI | C reviewed ARM64 digest; explicit `r2` for actual operation | Runtime utility | Public | No attachment bucket or fixture mode in R2 service |
 | BACKUP_ENVIRONMENT | backup | O fixture default; operator must select actual environment | Runtime utility | Non-secret | backup metadata/prefix contract |
 | BACKUP_RECIPIENT | backup | C age public recipient | Runtime utility | Public key | age utility; private identity not supplied to backup |
 | BACKUP_REMOTE, BACKUP_ENDPOINT | backup/restore | C controlled storage destination | Runtime utility | Non-secret endpoint | existing storage utility checks; no new app requirement |
 | BACKUP_ACCESS_KEY, BACKUP_SECRET_KEY | backup/retention | C dedicated scoped credentials | Runtime utility | Secret | existing utility; never reuse runtime attachment credentials |
 | RETENTION_REPLACEMENT, RETENTION_REPLACEMENT_BASE64 | retention CLI | C verified replacement metadata input | Runtime utility | Operational metadata | existing JSON metadata parser; not production app env |
-| RESTORE_BACKUP_ID, RESTORE_ENCRYPTED_SHA256, RESTORE_SNAPSHOT_STARTED_AT | restore fixture | C archive identity/integrity/time | Runtime utility | Operational metadata | existing restore utility checks |
-| RESTORE_ACCESS_KEY, RESTORE_SECRET_KEY | restore fixture | C separate read credentials | Runtime utility | Secret | existing controlled fixture utility |
-| RESTORE_DATABASE_URL | restore fixture | C isolated target, never source production DB | Runtime utility | Secret | existing restore target checks |
-| RESTORE_AGE_IDENTITY | restore fixture | C separately held private age identity | Runtime utility | Secret | age decryption; never source/image/backup bucket |
+| RESTORE_BACKUP_ID, RESTORE_ENCRYPTED_SHA256, RESTORE_SNAPSHOT_STARTED_AT | backup restore | C archive identity/integrity/time from independently verified records | Runtime utility | Operational metadata | production restore matches the exact UTC timestamp and checksum to the archive metadata |
+| RESTORE_ACCESS_KEY, RESTORE_SECRET_KEY | backup restore | C separate read credentials | Runtime utility | Secret | dedicated read-only bucket access |
+| RESTORE_SOURCE_REFERENCE, RESTORE_DATABASE_URL | isolated R2 restore | C non-secret source endpoint reference; isolated target credentials | Runtime utility | Target secret | Distinct hosts, new `_rehearsal` DB, verified libpq TLS |
+| RESTORE_AGE_IDENTITY | backup restore | C separately held private age identity | Runtime utility | Secret | age decryption; never source/image/backup bucket |
 | BACKUP_FAIL_AGE | backup test fault injection | Test only, absent production | Runtime fixture | Non-secret | existing failure path; no deployment mapping |
 
 QA-only `AUTH_RATE_LIMIT_MAX` and `FLOZ_TEST_REPORTING_NOW` are honored only under NODE_ENV=test. `FLOZ_NEXT_DIST_DIR` isolates test builds. `FLOZ_QA_*` and `PLAYWRIGHT_*` belong to the guarded disposable QA runner (`apps/web/e2e-environment.ts`), never production configuration.
@@ -84,7 +88,7 @@ Production APP_URL rejects single-label/local/reserved DNS names (including `.lo
 | Worker REDIS_URL | absent value silently defaulted to localhost even in production parser | explicit production value required; local/test default retained |
 | Worker REDIS_TLS | schema/client supported, absent Compose | Worker-only true default mapping; explicit invalid/insecure overrides still fail |
 | Docker context nested env | only root patterns explicit | nested .env/.env.* patterns explicit; no secret build args |
-| Web NEXT_PUBLIC_API_URL | runtime Compose only | required Compose build argument, validated before Next compilation; rebuild image when API target changes |
+| Web NEXT_PUBLIC_API_URL | Compose Web build argument | Vercel build setting or optional Docker argument; rebuild when API origin changes |
 | networks/migrator startup | existing contracts | B2/R08 topology unchanged; use the B4/R11 migration startup gate for releases |
 
 ## Verification boundary

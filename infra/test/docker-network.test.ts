@@ -17,7 +17,7 @@ describe('R08 Docker network boundaries', () => {
       expect(service(name)).toContain('networks: [private, egress]');
       expect(service(name)).not.toContain('ingress:');
     }
-    expect(service('web')).toContain('networks: [private]');
+
     expect(service('caddy')).not.toContain('egress');
     expect(compose).toMatch(/\n  egress:\n    driver: bridge\n    internal: false\n/);
     expect(compose).toMatch(/\n  private:\n    internal: true\n/);
@@ -28,7 +28,7 @@ describe('R08 Docker network boundaries', () => {
     expect(service('caddy')).toContain('ipv4_address: 172.30.0.2');
     expect(service('api')).toContain('TRUSTED_PROXY_IPS: 172.30.0.2');
     expect(compose.match(/^    ports:/gm)).toHaveLength(1);
-    for (const name of ['api', 'web', 'worker', 'migrator']) expect(service(name)).not.toMatch(/\bports:/);
+    for (const name of ['api', 'worker', 'migrator']) expect(service(name)).not.toMatch(/\bports:/);
     for (const name of ['worker', 'migrator']) expect(service(name)).not.toMatch(/\bexpose:/);
     expect(compose).not.toMatch(/network_mode:|privileged:|cap_add:|dns:|extra_hosts:/);
     expect(compose).toContain('subnet: 172.30.0.0/24');

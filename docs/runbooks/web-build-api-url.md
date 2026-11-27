@@ -7,7 +7,7 @@
 - Set an exact canonical public HTTPS origin, for example `https://api.example.com` or `https://api.example.com:8443`.
 - No credentials, trailing slash, path, query, fragment, localhost, private/reserved address, or internal hostname. Reuse the shared production-origin policy; DNS ownership, reachability and target TLS remain operator checks.
 - Missing/invalid production input fails the Next build without echoing the supplied value. The production API client never silently falls back to localhost.
-- Compose passes this single public value through `web.build.args`; the Docker build stage defines `ARG`/`ENV` immediately before the Web build. The final image does not need the runtime variable.
+- Set this public value in Vercel build settings or pass it as the optional Docker build argument. Oracle Compose neither builds nor hosts Web.
 - Never pass `BETTER_AUTH_SECRET`, `DATABASE_URL`, `REDIS_URL`, provider keys, passwords, or tokens as build arguments or `NEXT_PUBLIC_*` values. Server secrets remain service-specific runtime input.
 
 ## Building
@@ -16,7 +16,7 @@ Native workspace build: set `NEXT_PUBLIC_API_URL=https://api.example.com` in the
 
 Docker: `docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com -f infra/docker/web.Dockerfile -t floz-web:candidate .`
 
-Compose: select the operator-owned production env file as described in [production environment](production-environment.md), then build Web. The required interpolation fails before build when unset. Do not print resolved Compose configuration containing real server credentials.
+Vercel: use Next's default output and do not set `FLOZ_NEXT_STANDALONE`. Verify an approved HTTPS origin at build time. This does not lift R07 or the Web production HOLD.
 
 CI uses the reserved documentation origin `https://api.example.com` for compile-only artifacts; it is not a deployable target. The multiarch helper accepts `-WebApiUrl` and passes it only to the Web image. Set the approved target explicitly for a deployment candidate.
 
@@ -28,7 +28,7 @@ Development/test retains the explicit loopback HTTP URL and localhost default. T
 
 ## Production image packaging
 
-Web uses Next.js `output: 'standalone'` with the repository root as `outputFileTracingRoot`. The generated runtime preserves the pnpm dependency graph; do not flatten or manually copy individual dependencies. The image copies `.next/standalone` to `/app`, then `public` and `.next/static` to `/app/apps/web/`. Start the generated entrypoint with `node apps/web/server.js`, binding `HOSTNAME=0.0.0.0`. No TypeScript config loader, workspace install, or development tooling is needed at runtime. Isolated custom-dist QA retains the existing `next start` harness rather than producing a deployable standalone artifact.
+The compatibility Docker build opts into `output: 'standalone'` with `FLOZ_NEXT_STANDALONE=1` and the repository root as `outputFileTracingRoot`. The image copies `.next/standalone` to `/app`, then `public` and `.next/static` to `/app/apps/web/`. Start with `node apps/web/server.js` bound to `HOSTNAME=0.0.0.0`. Keep the pnpm dependency graph intact. Custom-dist QA still uses `next start` and does not produce a standalone artifact.
 
 Next.js 15's server trace conservatively includes the TypeScript compiler through its config-loader path. Exclude only `node_modules/typescript` using `outputFileTracingExcludes`: the generated server embeds the resolved configuration and does not compile TypeScript. Verify compiler absence and real startup/routes/image optimization on the resulting image, not just successful tracing.
 

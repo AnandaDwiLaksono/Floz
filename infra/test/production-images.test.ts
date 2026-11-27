@@ -20,7 +20,8 @@ describe('production artifacts', () => {
   test('Web ships the traced monorepo runtime, public and static assets without build tooling', () => {
     const file = read('infra/docker/web.Dockerfile');
     const config = read('apps/web/next.config.ts');
-    expect(config).toContain("output: e2eDistDir ? undefined : 'standalone'");
+    expect(config).toContain("!e2eDistDir && process.env.FLOZ_NEXT_STANDALONE === '1' ? 'standalone' : undefined");
+    expect(file).toContain('RUN FLOZ_NEXT_STANDALONE=1 pnpm --filter @floz/web build');
     expect(config).toContain("outputFileTracingRoot: resolve(__dirname, '../..')");
     expect(config).toContain("outputFileTracingExcludes: { '*': ['**/node_modules/typescript', '**/node_modules/typescript/**'] }");
     expect(file).toContain('/app/apps/web/public /app/apps/web/public');

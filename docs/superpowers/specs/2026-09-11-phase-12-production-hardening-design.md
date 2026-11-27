@@ -43,7 +43,7 @@ Numeric contracts are canonical in Sections 4-7. TLS precedence is canonical in 
 - No product features, changed Phase 9 policy, public signup, Better Auth Admin plugin, direct auth-table writes, or custom password hashing.
 - No generic business response deadline, automatic retry of uncertain mutations, or assertion that a response/socket timeout cancels database work.
 - No P0 global/distributed limiter or additional API process. No metrics platform, tracing stack, Kubernetes, service mesh, or new paid service requirement.
-- No DLQ/re-drive product, standalone Next output, automatic HSTS preload/includeSubDomains, or invented CSP nonce.
+- No DLQ/re-drive product, standalone Next output on Vercel, automatic HSTS preload/includeSubDomains, or invented CSP nonce. The optional Docker artifact has the narrow exception in §10.
 - Actual-environment first restore and recurring pilot operations belong to Phase 13 Gate B; deterministic isolated fixture restore belongs to Phase 12 Gate A.
 
 ## 4. Security Hardening
@@ -194,7 +194,7 @@ Section 5 exclusively defines API drain/DB hook order; Section 7 defines worker 
 
 ## 10. Web Production Hardening
 
-Vercel is primary. Preserve Next's default output and existing test distDir configuration (`apps/web/next.config.ts:3-10`), **including any Docker Web artifact**. No standalone switch or Docker exception. Optional Docker Web remains a compatibility artifact, not a new primary hosting target.
+Vercel hosts Web with Next's default output; preserve existing test distDir behavior. Owner-approved exception: `FLOZ_NEXT_STANDALONE=1` is set by the optional Web Docker build only; build-time `NEXT_PUBLIC_API_URL` stays required in both paths. Oracle A1 ARM64 runs backend services only. See ADR-004. R07 remains OPEN; Web production remains HOLD.
 
 Next `headers()` is the canonical Web header owner; Vercel emits those configured headers. Do not duplicate conflicting policy in Vercel configuration. Production HTTPS Web HSTS is `max-age=15552000`, without preload/includeSubDomains. Also emit nosniff, X-Frame-Options DENY and Referrer-Policy strict-origin-when-cross-origin.
 
@@ -306,7 +306,7 @@ Repository quality commands remain `pnpm lint`, `pnpm typecheck`, `pnpm test`, `
 
 **Gate B — Phase 13 operational launch acceptance (actual environment).** Before admitting production traffic, verify provisioned domains and cookie behavior; exact Caddy IP/narrow CIDR and firewall isolation; secrets/CA/direct session endpoints; permitted Vercel use; actual Oracle/Neon/Upstash/R2 availability, quotas and connection headroom; approved readiness cadence accounting for idle BullMQ traffic; and served TLS/header/origin behavior. Require an actual independent encrypted R2 archive within 24 hours, fresh pre-release backup, successful isolated actual-environment restore with integrity checks and measured RPO24h/RTO4h, deployment migrator evidence, rollout smoke, monitoring/alerts/runbooks and pilot UAT/launch approval. Gate A success does not establish any of these operational facts.
 
-**Exact priority boundary.** P0 includes every fixed security, resource-budget, local health/readiness, shutdown, packaging, migration and backup engineering contract above. P1 is only the optional enhancement list in Section 18; P0 does not depend on distributed limiting, metrics platforms, centralized shipping, throughput tuning or enhanced client reporting. Gate B is mandatory operational acceptance, not optional P1. Tracing, strict script CSP and DLQ/re-drive remain future. Neither gate is claimed passed by this design edit; no schema migration or Next standalone conversion is authorized.
+**Exact priority boundary.** P0 includes every fixed security, resource-budget, local health/readiness, shutdown, packaging, migration and backup engineering contract above. P1 is only the optional enhancement list in Section 18; P0 does not depend on distributed limiting, metrics platforms, centralized shipping, throughput tuning or enhanced client reporting. Gate B is mandatory operational acceptance, not optional P1. Tracing, strict script CSP and DLQ/re-drive remain future. This document is not gate evidence, schema migration approval, or approval of standalone output on Vercel.
 
 ## 17. Rollout / Compatibility
 
@@ -314,11 +314,11 @@ This is the Gate B operational sequence after Gate A acceptance, not a request t
 
 1. Confirm domains/cookie behavior, exact Caddy trust boundary, backup targets and Vercel permitted use. Provision env/secrets/CA material and direct migration endpoint before release.
 2. Validate TLS from Oracle A1, blocked direct API ingress, Caddy forwarded-header replacement and Web/API allowed origins.
-3. Resolve and record trusted Node22 Debian slim multiarch manifest digest; build production dependency closure, smoke amd64/arm64 with native dependencies. Preserve default Next output even for optional Web Docker.
+3. Resolve and record trusted multiarch base digests; smoke native dependencies on amd64/arm64. Stage reviewed GHCR backend digests on Oracle; validate configuration, image platform and Caddy before downtime under the exclusive release lock. Keep default Next output on Vercel and opt-in standalone for optional Docker Web only.
 4. Gate B: verify actual dedicated-R2 encrypted archive is within 24 hours, take a fresh pre-release archive, then record the isolated actual-environment restore and integrity/RTO evidence.
 5. Deploy operator invokes the one compiled migration artifact. Failure, contention or session loss blocks new API/worker rollout. Existing runtime policy during failure must not expose partially verified new code.
 6. Start API/worker, require prefixed API readiness and runtime-aware worker health, then admit Caddy traffic. A single-process pilot may have a maintenance interval; no zero-downtime claim.
-7. Deploy Web through Vercel with already-provisioned public API origin and Next-owned headers; perform credentialed auth/logout and regression smoke.
+7. After the Web production HOLD is independently lifted, deploy Web through Vercel with the approved public API origin and Next-owned headers; verify credentialed auth/logout and regression smoke. R07 remains OPEN.
 
 Preserve `/api/v1/health`, existing auth routes/envelopes, Better Auth ownership, Phase 9 and existing migration history. Stricter Origin/unknown-property enforcement is intentional compatibility tightening; update approved clients/tests before rollout, never use a production security bypass to preserve missing-Origin behavior.
 

@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { open, readFile, rename, rm } from 'node:fs/promises';
+import { open, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import postgres from 'postgres';
 import { Redis, type RedisOptions } from 'ioredis';
-import { normalizeRedisTls } from '@floz/config';
+import { normalizePostgresTls, normalizeRedisTls, type NodeEnv } from '@floz/config';
 import { readLocalWorkerHealth, type HealthResult, type WorkerIdentity } from './worker-health.js';
 
 export type ReadinessResult = { healthy: true } | { healthy: false; reason: string };
 type Pg = { unsafe(query: string): Promise<unknown>; end(options?: { timeout?: number }): Promise<unknown> };
 type RedisProbe = { ping(): Promise<unknown>; disconnect(reconnect?: boolean): void | Promise<unknown> };
-type PgOptions = { max: 1; connect_timeout: number; idle_timeout: number; connection: { statement_timeout: number } };
+type PgOptions = { max: 1; connect_timeout: number; idle_timeout: number; connection: { statement_timeout: number }; ssl?: { rejectUnauthorized: true } };
 export type ReadinessInput = { directory?: string; databaseUrl?: string; redisUrl?: string; redisTls?: string; nodeEnv?: string; timeoutMs?: number; totalTimeoutMs?: number; localHealth?: () => Promise<HealthResult>; postgresFactory?: (url: string, options: PgOptions) => Pg | Promise<Pg>; redisFactory?: (url: string, options: RedisOptions) => RedisProbe | Promise<RedisProbe> };
 type LockOwner = { pid: number; nonce: string; startedAt: number; worker: WorkerIdentity };
 const processAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -39,16 +39,8 @@ async function acquire(directory: string, worker: WorkerIdentity) {
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    let previous: unknown;
-    try { previous = JSON.parse(await readFile(path, 'utf8')); } catch { return undefined; }
-    if (!validOwner(previous) || processAlive(previous.pid) || !sameWorker(previous.worker, worker)) return undefined;
-    const stale = `${path}.${process.pid}.${randomUUID()}.stale`;
-    try { await rename(path, stale); } catch { return undefined; }
-    try {
-      const moved: unknown = JSON.parse(await readFile(stale, 'utf8'));
-      if (!validOwner(moved) || moved.pid !== previous.pid || moved.nonce !== previous.nonce || moved.startedAt !== previous.startedAt || !sameWorker(moved.worker, previous.worker)) return undefined;
-      return await acquire(directory, worker);
-    } finally { await rm(stale, { force: true }); }
+    // ponytail: private container tmpfs; reset the container rather than racing stale-owner recovery.
+    return undefined;
   }
 }
 
@@ -58,19 +50,16 @@ export async function checkReadiness(input: ReadinessInput = {}): Promise<Readin
   const remaining = () => deadline - Date.now();
   const local = input.localHealth ?? (() => readLocalWorkerHealth({ directory, isProcessAlive: processAlive }));
   let release: (() => Promise<void>) | undefined;
-  let released = false;
-  const releaseOnce = async () => { if (!released) { released = true; await release?.(); } };
-  let pg: Pg | undefined;
-  let redis: RedisProbe | undefined;
   let result: ReadinessResult = { healthy: false, reason: 'dependency' };
-  let settled = true;
   let lateFactories: [Promise<Pg>, Promise<RedisProbe>] | undefined;
   const settleLateFactories = async () => {
     if (!lateFactories) return;
     const [pgResult, redisResult] = await Promise.allSettled(lateFactories);
-    if (redisResult.status === 'fulfilled') try { await bounded(Promise.resolve(redisResult.value.disconnect(false)), 0); } catch {}
-    if (pgResult.status === 'fulfilled') try { await pgResult.value.end({ timeout: 1 }); } catch {}
-    await releaseOnce().catch(() => undefined);
+    await Promise.all([
+      pgResult.status === 'fulfilled' && Promise.resolve().then(() => pgResult.value.end({ timeout: 1 })),
+      redisResult.status === 'fulfilled' && Promise.resolve().then(() => redisResult.value.disconnect(false)),
+    ]);
+    await release?.();
   };
   try {
     if (!(await bounded(local(), remaining())).healthy) return { healthy: false, reason: 'local' };
@@ -83,24 +72,22 @@ export async function checkReadiness(input: ReadinessInput = {}): Promise<Readin
     if (!databaseUrl || !redisUrl) return { healthy: false, reason: 'configuration' };
     const dependencyMs = Math.min(input.timeoutMs ?? 2000, 2000, remaining());
     const pgOptions: PgOptions = { max: 1, connect_timeout: 2, idle_timeout: 1, connection: { statement_timeout: 2000 } };
-    const { tls } = normalizeRedisTls(redisUrl, input.redisTls ?? process.env.REDIS_TLS, (input.nodeEnv ?? process.env.NODE_ENV ?? 'development') as 'development' | 'test' | 'production');
-    const redisOptions: RedisOptions = { lazyConnect: true, maxRetriesPerRequest: 1, connectTimeout: 2000, commandTimeout: 2000, retryStrategy: () => null, tls: tls ? {} : undefined };
-    const pgFactory = Promise.resolve(input.postgresFactory?.(databaseUrl, pgOptions) ?? postgres(databaseUrl, pgOptions));
-    const redisFactory = Promise.resolve(input.redisFactory?.(redisUrl, redisOptions) ?? new Redis(redisUrl, redisOptions));
-    pgFactory.then((owner) => { pg = owner; }, () => undefined);
-    redisFactory.then((owner) => { redis = owner; }, () => undefined);
-    lateFactories = [pgFactory, redisFactory];
-    [pg, redis] = await bounded(Promise.all(lateFactories), remaining());
-    await bounded(Promise.all([pg.unsafe('SELECT 1'), redis.ping()]), Math.min(dependencyMs, remaining()));
-    if (!(await bounded(local(), remaining())).healthy) return { healthy: false, reason: 'local' };
-    result = { healthy: true };
-  } catch (error) { result = { healthy: false, reason: error instanceof Error && error.message === 'readiness-timeout' ? 'timeout' : 'dependency' }; settled = false; void settleLateFactories(); }
-  finally {
-    if (redis) try { await bounded(Promise.resolve(redis.disconnect(false)), remaining()); } catch { result = { healthy: false, reason: 'timeout' }; settled = false; }
-    if (pg) {
-      try { await bounded(pg.end({ timeout: 1 }), remaining()); } catch { result = { healthy: false, reason: remaining() <= 0 ? 'timeout' : 'cleanup' }; settled = false; }
+    const nodeEnv = (input.nodeEnv ?? process.env.NODE_ENV ?? 'development') as NodeEnv;
+    if (nodeEnv === 'production') {
+      normalizePostgresTls(databaseUrl, process.env.DB_SSL, nodeEnv);
+      pgOptions.ssl = { rejectUnauthorized: true };
     }
-    if (release && settled) try { await bounded(releaseOnce(), remaining()); } catch { result = { healthy: false, reason: 'cleanup' }; }
+    const { tls } = normalizeRedisTls(redisUrl, input.redisTls ?? process.env.REDIS_TLS, nodeEnv);
+    const redisOptions: RedisOptions = { lazyConnect: true, maxRetriesPerRequest: 1, connectTimeout: 2000, commandTimeout: 2000, retryStrategy: () => null, tls: tls ? {} : undefined };
+    const pgFactory = Promise.resolve().then(() => input.postgresFactory?.(databaseUrl, pgOptions) ?? postgres(databaseUrl, pgOptions));
+    const redisFactory = Promise.resolve().then(() => input.redisFactory?.(redisUrl, redisOptions) ?? new Redis(redisUrl, redisOptions));
+    lateFactories = [pgFactory, redisFactory];
+    const [pg, redis] = await bounded(Promise.all(lateFactories), remaining());
+    await bounded(Promise.all([pg.unsafe('SELECT 1'), redis.ping()]), Math.min(dependencyMs, remaining()));
+    result = (await bounded(local(), remaining())).healthy ? { healthy: true } : { healthy: false, reason: 'local' };
+  } catch (error) { result = { healthy: false, reason: error instanceof Error && error.message === 'readiness-timeout' ? 'timeout' : 'dependency' }; }
+  finally {
+    if (release) try { await bounded(lateFactories ? settleLateFactories() : release(), remaining()); } catch { result = { healthy: false, reason: remaining() <= 0 ? 'timeout' : 'cleanup' }; }
   }
   return result;
 }

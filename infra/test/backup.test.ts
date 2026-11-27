@@ -14,9 +14,31 @@ const child = (output: string, code = 0) => {
   queueMicrotask(() => { process.stdout.end(output); process.emit('close', code); });
   return process;
 };
-const options = (stage: string, overrides = {}) => ({ backupId: 'b1', environment: 'test', recipient, remote: 'fixture/backups', endpoint: 'http://minio:9000', accessKey: 'fixture-upload', secretKey: 'fixture-secret', stage, databaseUrl: 'postgres://fixture:fixture@db:5432/fixture', spawnChild: (command: string) => child(command === 'pg_dump' ? 'dump' : ''), upload: async () => {}, download: async () => readFile(stage), journal: async () => ({ migration: '0001' }), ...overrides });
+const spawnFixture = (failure?: string, onLock?: (sql: string) => void) => (command: string) => {
+  if (command !== 'psql') return child(command === 'pg_dump' ? 'dump' : '', command === failure ? 42 : 0);
+  const exporter = new EventEmitter() as EventEmitter & { stdout: PassThrough; stdin: PassThrough; kill: () => void };
+  exporter.stdout = new PassThrough(); exporter.stdin = new PassThrough();
+  exporter.kill = () => { exporter.stdout.end(); exporter.emit('close', null); };
+  exporter.stdin.on('data', (chunk) => {
+    const sql = String(chunk);
+    if (sql.includes('current_database()')) exporter.stdout.write('{"database":"actual_db","pid":42}\n');
+    else if (sql.includes('pg_try_advisory_lock_shared')) {
+      onLock?.(sql);
+      exporter.stdout.write(`${JSON.stringify({ snapshot: '00000003-0000001A-1', startedAt: '2026-01-01T00:00:00Z', serverVersion: '16.15', journal: { count: 1, latest: 1 } })}\n`);
+    }
+  });
+  exporter.stdin.once('finish', () => { exporter.stdout.end('snapshot-closed\n'); exporter.emit('close', 0); });
+  return exporter;
+};
+const options = (stage: string, overrides = {}) => ({ backupId: 'b1', environment: 'test', recipient, remote: 'fixture/backups', endpoint: 'http://minio:9000', accessKey: 'fixture-upload', secretKey: 'fixture-secret', stage, databaseUrl: 'postgres://fixture:***@db:5432/fixture', spawnChild: spawnFixture(), upload: async () => {}, download: async () => readFile(stage), publishMetadata: async () => {}, publishLastSuccess: async () => {}, ...overrides });
 
 describe('backup pipeline', () => {
+  test('locks the server database, not the connection alias', async () => {
+    const stage = join(await mkdtemp(join(tmpdir(), 'floz-backup-')), 'backup.dump.age');
+    let lockSql = '';
+    await createBackup(options(stage, { spawnChild: spawnFixture(undefined, (sql) => { lockSql = sql; }) }) as never);
+    expect(lockSql).toContain('pg_try_advisory_lock_shared(-8575906791336296536::bigint)');
+  });
   test('streams pg_dump stdout into age and removes encrypted stage after verified download', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'floz-backup-')); const stage = join(dir, 'backup.dump.age'); const published: string[] = [];
     const result = await createBackup(options(stage, { publishMetadata: async () => { published.push('metadata'); }, publishLastSuccess: async () => { published.push('last-success'); }, retain: async () => { published.push('retention'); } }) as never);
@@ -43,7 +65,7 @@ describe('backup pipeline', () => {
   test.each(['pg_dump', 'age', 'upload', 'download', 'metadata', 'last-success'])('does not publish last-success when %s fails', async (failure) => {
     const dir = await mkdtemp(join(tmpdir(), 'floz-backup-')); const stage = join(dir, 'backup.dump.age'); const published: string[] = [];
     const failed = () => { throw new Error(`${failure} failed`); };
-    const overrides = failure === 'pg_dump' || failure === 'age' ? { spawnChild: (command: string) => child(command === 'pg_dump' ? 'dump' : '', command === failure ? 42 : 0), upload: async () => {}, download: async () => readFile(stage), publishMetadata: async () => {}, publishLastSuccess: async () => { published.push('last-success'); } } : {
+    const overrides = failure === 'pg_dump' || failure === 'age' ? { spawnChild: spawnFixture(failure), publishLastSuccess: async () => { published.push('last-success'); } } : {
       upload: failure === 'upload' ? failed : async () => {},
       download: failure === 'download' ? failed : async () => readFile(stage),
       publishMetadata: failure === 'metadata' ? failed : async () => {},

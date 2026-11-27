@@ -6,7 +6,7 @@ import { parseWebEnv } from '@floz/config';
 const e2eDistDir = process.env.FLOZ_NEXT_DIST_DIR;
 
 const nextConfig: NextConfig = {
-  output: e2eDistDir ? undefined : 'standalone',
+  output: !e2eDistDir && process.env.FLOZ_NEXT_STANDALONE === '1' ? 'standalone' : undefined,
   outputFileTracingRoot: resolve(__dirname, '../..'),
   outputFileTracingExcludes: { '*': ['**/node_modules/typescript', '**/node_modules/typescript/**'] },
   distDir: e2eDistDir || '.next',

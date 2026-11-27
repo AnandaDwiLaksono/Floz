@@ -1,6 +1,7 @@
 services:
   caddy:
     image: caddy:2.10.2-alpine@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d
+    platform: linux/arm64
     ports: ["80:80", "443:443"]
     environment:
       API_HOST: ${API_HOST:?API_HOST required}
@@ -11,13 +12,17 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    depends_on: [api, web]
+    depends_on:
+      api:
+        condition: service_healthy
     networks:
       ingress: {}
       private:
         ipv4_address: 172.30.0.2
   api:
-    build: { context: .., dockerfile: infra/docker/api.Dockerfile }
+    image: ${API_IMAGE:?API_IMAGE digest required}
+    platform: linux/arm64
+    stop_grace_period: 40s
     depends_on:
       migrator:
         condition: service_completed_successfully
@@ -40,35 +45,28 @@ services:
       retries: 6
       start_period: 10s
     networks: [private, egress]
-  web:
-    build:
-      context: ..
-      dockerfile: infra/docker/web.Dockerfile
-      args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL required}
-    expose: ["3000"]
-    environment:
-      NODE_ENV: production
-    networks: [private]
   worker:
-    build: { context: .., dockerfile: infra/docker/worker.Dockerfile }
+    image: ${WORKER_IMAGE:?WORKER_IMAGE digest required}
+    platform: linux/arm64
+    stop_grace_period: 40s
     depends_on:
       migrator:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}
       REDIS_URL: ${REDIS_URL:?REDIS_URL required}
+      DATABASE_URL: ${WORKER_DATABASE_URL:?WORKER_DATABASE_URL required (direct or session-affine)}
       REDIS_TLS: ${REDIS_TLS:-true}
     networks: [private, egress]
     tmpfs: ["/run/floz-worker:rw,noexec,nosuid,size=1m,mode=1777"]
     read_only: true
   migrator:
-    build: { context: .., dockerfile: infra/docker/migrate.Dockerfile }
+    image: ${MIGRATOR_IMAGE:?MIGRATOR_IMAGE digest required}
+    platform: linux/arm64
     restart: "no"
     environment:
       NODE_ENV: production
-      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL required}
+      DATABASE_URL: ${MIGRATOR_DATABASE_URL:?MIGRATOR_DATABASE_URL required (direct or session-affine)}
     networks: [private, egress]
 
 networks:

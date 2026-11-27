@@ -6,9 +6,9 @@ Scope: Phase 13.4 B2 only; no deployment approval. The B1/R10 environment contra
 
 | Service | Before | After | Intended inbound | Required outbound |
 |---|---|---|---|---|
-| Caddy | ingress + private | unchanged | Published TCP 80/443; reverse proxy to API:3001 and Web:3000 | DNS/ACME/HTTPS using ingress |
+| Caddy | ingress + private | unchanged | Published TCP 80/443; only `/api/v1/*` forwarded to API:3001 | DNS/ACME/HTTPS using ingress |
 | API | private | private + egress | Caddy through private; no published port; expose 3001 is metadata | Managed PostgreSQL with verified TLS; Resend HTTPS |
-| Web | private | unchanged | Caddy through private; no published port; expose 3000 is metadata | No current external runtime server-side dependency; browser uses public HTTPS API |
+| Web | private | absent from Oracle | Vercel only | Browser uses public HTTPS API |
 | Worker | private | private + egress | No published/exposed listener | Managed PostgreSQL and Redis protocol with verified TLS |
 | Migrator | private | private + egress | No published/exposed listener | Direct/session-affine PostgreSQL with verified TLS |
 
@@ -26,4 +26,4 @@ The regression test `infra/test/docker-network.test.ts` protects memberships, in
 
 Runtime QA must use ownership-labelled disposable resources, prove ownership before destructive cleanup, and read back remaining containers/networks/volumes. Exercise the rendered network memberships with controlled off-network PostgreSQL/Redis/HTTPS fixtures, DNS/default routes, positive verified TLS plus untrusted-CA/wrong-host negatives, private-only denied egress, proxy-to-API and no unintended published ports. Substitute QA-only endpoints/CA without changing production TLS defaults. A surrogate Web listener tests proxy networking only, not the Web artifact or R09.
 
-Controlled fixture success is not proof of Neon, Upstash, Resend delivery, public ACME trust or production reachability. Real provider DNS/TLS/ACLs, approved sender/domain, host firewall and release execution require separate authorized operator checks without logging credentials. Migrator connectivity does not close R11 or authorize a production migration. Vercel remains the primary Web hosting design; the existing Compose Web compatibility topology is retained.
+Controlled fixture success is not proof of Neon, Upstash, Resend delivery, public ACME trust or production reachability. Real provider DNS/TLS/ACLs, approved sender/domain, host firewall and release execution require separate authorized operator checks without logging credentials. Migrator connectivity does not close R11 or authorize a production migration. Vercel hosts Web; the optional Web Docker artifact is not part of Oracle Compose.

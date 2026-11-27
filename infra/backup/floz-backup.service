@@ -1,0 +1,17 @@
+[Unit]
+Description=FLOZ encrypted PostgreSQL backup to R2
+# Gate B: assert an impossible condition before any unit command runs.
+# Backup would require 10 sessions; the approved limit remains 9.
+AssertPathExists=!/
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/floz/backup-image.env
+# Docker receives the env-file path, not its values on the command line.
+ExecStart=/usr/bin/docker run --name floz-r2-backup --rm --pull=never --platform=linux/arm64 --read-only --cap-drop=ALL --security-opt=no-new-privileges --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777,size=1g --env-file /etc/floz/backup.env --env BACKUP_MODE=r2 ${BACKUP_IMAGE} /app/infra/backup/backup.mjs
+ExecStopPost=-/usr/bin/docker stop --time 10 floz-r2-backup
+TimeoutStartSec=2h
+TimeoutStopSec=30s

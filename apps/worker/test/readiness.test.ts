@@ -22,6 +22,32 @@ describe('worker dependency readiness', () => {
     for (const probe of [options(await dir(), async () => { throw new Error('pg'); }), options(await dir(), async () => 1, async () => { throw new Error('redis'); }), { ...options(await dir()), postgresFactory: () => { throw new Error('TLS'); } }]) expect(await checkReadiness(probe)).toMatchObject({ healthy: false, reason: 'dependency' });
   });
 
+  it.each(['', '?sslmode=require', '?sslmode=verify-full'])('requires certificate verification in production (%s)', async (query) => {
+    const probe = options(await dir());
+    const applied: unknown[] = [];
+    const result = await checkReadiness({ ...probe, nodeEnv: 'production', databaseUrl: `postgres://pg.example/floz${query}`, redisUrl: 'rediss://redis.example', postgresFactory: (_url, options) => {
+      applied.push(options);
+      return probe.postgresFactory();
+    } });
+    expect(result).toEqual({ healthy: true });
+    expect(applied).toEqual([expect.objectContaining({ max: 1, ssl: { rejectUnauthorized: true } })]);
+  });
+
+  it('rejects insecure production PostgreSQL TLS before connecting', async () => {
+    const result = await checkReadiness({ ...options(await dir()), nodeEnv: 'production', databaseUrl: 'postgres://pg.example/floz?sslmode=disable', redisUrl: 'rediss://redis.example' });
+    expect(result.healthy).toBe(false);
+  });
+
+  it('releases readiness ownership after synchronous validation or factory failure', async () => {
+    const probe = options(await dir());
+    await expect(checkReadiness({ ...probe, nodeEnv: 'production', databaseUrl: 'postgres://unused?sslmode=disable' })).resolves.toMatchObject({ healthy: false });
+    await expect(checkReadiness(probe)).resolves.toEqual({ healthy: true });
+    let closed = false;
+    await expect(checkReadiness({ ...probe, postgresFactory: () => ({ unsafe: async () => 1, end: async () => { closed = true; } }), redisFactory: () => { throw new Error('redis factory'); } })).resolves.toMatchObject({ healthy: false });
+    expect(closed).toBe(true);
+    await expect(checkReadiness(probe)).resolves.toEqual({ healthy: true });
+  });
+
   it('bounds both dependency timeouts and releases owners', async () => {
     for (const probe of [options(await dir(), () => new Promise<never>(() => undefined)), options(await dir(), async () => 1, () => new Promise<never>(() => undefined))]) expect(await checkReadiness({ ...probe, timeoutMs: 10 })).toMatchObject({ healthy: false, reason: 'timeout' });
   });
@@ -117,12 +143,16 @@ describe('worker dependency readiness', () => {
     await expect(checkReadiness(options(directory))).resolves.toEqual({ healthy: true });
   });
 
-  it('recovers only a stale lock bound to the current worker identity', async () => {
+  it('leaves stale ownership intact for concurrent callers until runtime reset', async () => {
     const directory = await dir();
     const worker = { pid: process.pid, instanceId: 'worker-a', startTime: 1 };
     await writeFile(join(directory, 'current.json'), JSON.stringify(worker));
-    await writeFile(join(directory, 'readiness.lock'), JSON.stringify({ pid: 999999, nonce: 'old', startedAt: 1, worker }));
-    await expect(checkReadiness(options(directory))).resolves.toEqual({ healthy: true });
+    const lock = JSON.stringify({ pid: 999999, nonce: 'old', startedAt: 1, worker });
+    await writeFile(join(directory, 'readiness.lock'), lock);
+    await expect(Promise.all([checkReadiness(options(directory)), checkReadiness(options(directory))])).resolves.toEqual([
+      { healthy: false, reason: 'overlap' }, { healthy: false, reason: 'overlap' },
+    ]);
+    expect(await readFile(join(directory, 'readiness.lock'), 'utf8')).toBe(lock);
     await writeFile(join(directory, 'readiness.lock'), JSON.stringify({ pid: 999999, nonce: 'old', startedAt: 1, worker: { ...worker, instanceId: 'other' } }));
     await expect(checkReadiness(options(directory))).resolves.toMatchObject({ healthy: false, reason: 'overlap' });
   });

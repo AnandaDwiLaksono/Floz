@@ -26,9 +26,11 @@
   handle @ready {
     import api_proxy
   }
-  @api path /api/*
+  @api path /api/v1/*
   handle @api {
     import api_proxy
   }
-  reverse_proxy web:3000
+  handle {
+    respond 404
+  }
 }
