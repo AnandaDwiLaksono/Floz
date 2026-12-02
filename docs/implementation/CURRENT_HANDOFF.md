@@ -13,6 +13,8 @@ Phase 12 Production Hardening is 100% complete across all engineering implementa
 
 ## Completed Work (Phase 12)
 
+Historical Phase 12 budget figures (8/9/11) below are superseded by the [approved source budget](../decisions/OPEN_DECISIONS.md); Gate B is not approved.
+
 - **Database Owner Budgets & TLS:** Configured fixed pool sizes (API AuthService `max = 2`, Worker persistent `max = 1` x 4, Worker transient `max = 1` x 2, normal baseline 8, readiness probe 9, peak maintenance budget 11). `WORKER_CONCURRENCY = 1` enforced. Verified PostgreSQL TLS enforced in production with short connect/statement/lock timeouts.
 - **API Ingress Security & Rate Limiting:** Global `CookieOriginGuard` protecting 40 unsafe mutation routes across 12 resource categories. Fixed 10 requests / 60s / IP rate limiter on sensitive auth routes with `Retry-After` header on 429. Public signup unmounted (404). Request payload >1 MiB returns 413. Unknown DTO/query fields return 400. Strict approved-origin CORS.
 - **Observability & Graceful Shutdown:** Sanitized request diagnostics and sensitive field redaction (`[REDACTED]`) in JSON Pino logs. Two-stage API shutdown coordinator (30s graceful drain, 35s hard watchdog) verified with clean exit 0 in Linux container SIGTERM harness. Canonical health probes `/api/v1/health`, `/api/v1/health/live`, `/api/v1/health/ready` (0 extra DB owners created by readiness).

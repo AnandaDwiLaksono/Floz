@@ -132,7 +132,7 @@ export async function createBackup({ mode = 'fixture', backupId = randomUUID(), 
   validateStorage({ mode, endpoint, remote });
   if (!safeName(environment) || !safeName(backupId) || backupId.toLowerCase() === 'last-success') throw new Error('unsafe backup target');
   const db = verifiedDatabase(source, mode === 'r2').toString();
-  if (mode === 'r2') throw new Error('Operational backup blocked: candidate requires 10 PostgreSQL sessions; approved limit is 9');
+  if (mode === 'r2') throw new Error('Operational backup HOLD: Gate B requires separate authorization and provider verification');
   if (!Number.isInteger(snapshotTimeoutMs) || snapshotTimeoutMs < 1 || snapshotTimeoutMs > 90 * 60 * 1000) throw new Error('Invalid snapshot timeout');
   const needsStorage = !upload || !download || !publishMetadata || !publishLastSuccess;
   let session, workDir, stagePath, verifyPath, stageOwned;

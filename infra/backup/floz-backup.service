@@ -1,7 +1,7 @@
 [Unit]
 Description=FLOZ encrypted PostgreSQL backup to R2
 # Gate B: assert an impossible condition before any unit command runs.
-# Backup would require 10 sessions; the approved limit remains 9.
+# The approved session budget does not authorize operational backup.
 AssertPathExists=!/
 After=docker.service network-online.target
 Requires=docker.service

@@ -1,8 +1,11 @@
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createBackup, validateStorage } from '../backup/backup.mjs';
 import { restore, validateRestore } from '../backup/restore.mjs';
+
+vi.mock('node:child_process', () => ({ spawn: vi.fn(() => { throw new Error('Unexpected child process'); }) }));
 
 const endpoint = `https://${'a'.repeat(32)}.r2.cloudflarestorage.com`;
 const source = 'postgres://fixture@source.example/floz?sslmode=verify-full&sslrootcert=system';
@@ -21,8 +24,9 @@ describe('backup operations trust boundaries', () => {
     await expect(createBackup({ mode: 'r2', endpoint, remote: 'r2/floz-backups', environment: 'pilot', recipient: `age1${'a'.repeat(58)}`, databaseUrl: source.replace('verify-full', 'require') } as never)).rejects.toThrow(/verify-full/);
   });
 
-  it('blocks operational backup before storage or PostgreSQL under the nine-session limit', async () => {
-    await expect(createBackup({ mode: 'r2', endpoint, remote: 'r2/floz-backups', environment: 'pilot', recipient: `age1${'a'.repeat(58)}`, databaseUrl: source, accessKey: '', secretKey: '' } as never)).rejects.toThrow(/10 PostgreSQL sessions; approved limit is 9/);
+  it('keeps R2 backup on Gate B HOLD before storage or PostgreSQL', async () => {
+    await expect(createBackup({ mode: 'r2', endpoint, remote: 'r2/floz-backups', environment: 'pilot', recipient: `age1${'a'.repeat(58)}`, databaseUrl: source, accessKey: 'fixture-upload', secretKey: 'fixture-secret' } as never)).rejects.toThrow(/HOLD: Gate B/);
+    expect(spawn).not.toHaveBeenCalled();
     const unit = readFileSync(resolve(__dirname, '../backup/floz-backup.service'), 'utf8');
     expect(unit.split('[Service]')[0]).toMatch(/^AssertPathExists=!\/\r?\n/m);
   });

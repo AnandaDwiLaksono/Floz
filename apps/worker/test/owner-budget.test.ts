@@ -57,10 +57,11 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
   });
 
 
-  it('verifies the approved PostgreSQL connection budget totals', () => {
-    const apiPersistentSlots = 2;
-    const workerPersistentSlots = 2;
-    const workerTransientRuntimeSlots = 2; // One reconciliation session and one due-soon job lane.
+  it('accounts for FLOZ source sessions and operational headroom', () => {
+    const apiPersistentSlots = parseApiEnv({ NODE_ENV: 'test' }).DB_POOL_MAX;
+    const workerPoolMax = parseWorkerEnv({ NODE_ENV: 'test' }).DB_POOL_MAX;
+    const workerPersistentSlots = 2 * workerPoolMax; // Shared jobs and outbox.
+    const workerTransientRuntimeSlots = 2 * workerPoolMax; // Reconciliation and due-soon.
     const normalRuntimeTotal = apiPersistentSlots + workerPersistentSlots + workerTransientRuntimeSlots;
     expect(normalRuntimeTotal).toBe(6);
 
@@ -68,8 +69,10 @@ describe('Task 3 — PostgreSQL Owner Budget & Concurrency Verification', () => 
     const runtimePlusReadinessTotal = normalRuntimeTotal + readinessSlots;
     expect(runtimePlusReadinessTotal).toBe(7);
 
-    const maintenanceSlots = 2;
-    const maintenanceCeiling = runtimePlusReadinessTotal + maintenanceSlots;
-    expect(maintenanceCeiling).toBe(9);
+    const migratorSlots = 1;
+    const backupSlots = 2; // Snapshot exporter and serial pg_dump can overlap.
+    const conservativePeak = runtimePlusReadinessTotal + migratorSlots + backupSlots;
+    expect(conservativePeak).toBe(10);
+    expect(conservativePeak + 2).toBe(12); // FLOZ reserve only; provider/admin and isolated restore are separate.
   });
 });

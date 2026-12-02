@@ -1,5 +1,7 @@
 # Phase 12: Production Hardening Implementation Plan
 
+Historical plan: its PostgreSQL budget figures are superseded by the [approved source budget](../../decisions/OPEN_DECISIONS.md). The Gate B provider quota/headroom requirement remains in force.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Status:** FINAL IMPLEMENTATION PLAN / APPROVED FOR EXECUTION ONLY
@@ -581,4 +583,4 @@ Each script named phase12 is proposed; existing clean DB/E2E and root quality sc
 - Reverse trace: each task maps back to Sections 4–17 and Gate A evidence; no task authorizes a schema migration, global limiter, standalone Next, script CSP, DLQ/re-drive, production deployment, Gate B, external document schema changes, or Phase 9 edits.
 - Exact accepted contracts retained: API/worker 30/35-second shutdown; verified TLS; one API AuthService owner max2; every Worker/runtime/temporary/maintenance owner max1; Worker concurrency 1; totals 8/9/11; heartbeat 15/45; Docker local-only health 30/30/5/3; readiness 2/3 with API readiness borrowing AuthService and creating no owner; migration 60 seconds/session PID continuity; backup custom dump→age→SHA-256→fixture restore; 7 daily/4 weekly.
 - Implementation-discovered amendment: Checkpoint A remains accepted for configuration, TLS, timeout and owner architecture; only API physical capacity was reopened after regression evidence. Checkpoint B implementation is preserved; acceptance remains blocked until API max2 is implemented and membership `[200,409]` without 500, team `[200,200]`, full `@floz/api`, focused config/database/worker tests, lint and typecheck are green.
-- Gate A exclusions: no Oracle/Neon/Upstash/R2 production credentials, real domain, provider quota, public deployment, actual-environment restore/RPO/RTO, or Gate B launch evidence. Phase 13 Gate B must verify provider quota and operational headroom for source ceiling 11 plus provider/admin/other-session usage.
+- Gate A exclusions: no Oracle/Neon/Upstash/R2 production credentials, real domain, provider quota, public deployment, actual-environment restore/RPO/RTO, or Gate B launch evidence. Phase 13 Gate B must verify provider quota and operational headroom for the revised source ceiling plus provider/admin/other-session usage.

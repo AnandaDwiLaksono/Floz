@@ -30,6 +30,9 @@ Gate A represents controlled, deterministic engineering verification executed in
 ## 3. Major Production-Hardening Contracts
 
 ### 3.1 Database Connection Owner Budget & Pool Policies
+
+Historical Phase 12 figures below (8/9/11) are superseded. See the [current approved source budget](../decisions/OPEN_DECISIONS.md): 6 runtime / 7 with readiness / 10 conservative peak / 12 operational ceiling. This does not change historical Gate A evidence or lift Gate B HOLD.
+
 - **API Primary:** 1 owner (fixed capacity `max = 2`)
 - **Worker Persistent Owners:** 4 owners (fixed capacity `max = 1` each: Recurring Outbox, Notification Outbox, Recurrence Scheduler, Reconciliation Loop)
 - **Worker Transient Runtime Owners:** 2 owners (fixed capacity `max = 1` each)

@@ -18,6 +18,10 @@ Raw `docker compose up` orders newly started dependencies, but cannot stop an ol
 
 Run explicit readiness only in the current Worker container with its private `/run/floz-worker` tmpfs; never share or override that path in a release. A stale, malformed or interrupted probe lock fails closed. Do not unlink it in a live container. Use the supported locked release retry to stop the old container and reset its tmpfs before a new probe.
 
+## First release to an empty database
+
+An empty database has no `drizzle.__drizzle_migrations`; the normal fresh-backup precondition cannot be met by FLOZ backup before the first migration. Initial release remains blocked until the owner approves a separate bootstrap procedure. It must prove target identity and emptiness, define pre-migration protection and recovery, preserve the release lock and migration-before-startup ordering, and keep ingress closed until a post-migration R2 backup is verified and all release gates are met. This is a requirement, not an executable exception: do not use raw Compose, skip the fresh-backup gate, or weaken journal validation. R2 and systemd HOLD still require separate authorization.
+
 ## Failure matrix
 
 | Condition | Migrator | Deployment/application behavior |
