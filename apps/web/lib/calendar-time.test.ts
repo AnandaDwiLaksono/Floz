@@ -52,7 +52,9 @@ describe('calendar-time', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-08-01T23:30:00.000Z'));
     expect(getCalendarDayKey('2026-08-01T23:30:00.000Z', 'Asia/Jakarta')).toBe('2026-08-02');
-    expect(formatCalendarLabel('2026-08-01T23:30:00.000Z', 'Asia/Jakarta', { dateStyle: 'short' })).toBe('02/08/2026');
+    const expectedLabel = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeZone: 'UTC' })
+      .format(new Date('2026-08-02T00:00:00.000Z'));
+    expect(formatCalendarLabel('2026-08-01T23:30:00.000Z', 'Asia/Jakarta', { dateStyle: 'short' })).toBe(expectedLabel);
     expect(getTodayInTimezone('Asia/Jakarta')).toBe('2026-08-02');
   });
 

@@ -21,7 +21,38 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
-      - run: pnpm test
+      - run: pnpm --filter @floz/web exec playwright install --only-shell chromium
+      - name: Test with disposable PostgreSQL and Redis
+        shell: bash
+        run: |
+          owner=$(node -p "require('node:crypto').randomBytes(16).toString('hex')")
+          db="floz_qa_${owner}"
+          pg=
+          redis=
+          trap 'if [[ -n "$redis" ]]; then docker rm -fv "$redis"; fi; if [[ -n "$pg" ]]; then docker rm -fv "$pg"; fi' EXIT
+
+          # The QA guard checks the local tag; populate it from an immutable digest.
+          for image in \
+            postgres:16-alpine@sha256:3c5c8892d184f738f4fe282d14ddaa613a38f00f4189d2d94725ebe6f2909ddb \
+            redis:7-alpine@sha256:520775a41a63e77e06c73e35d2fd9cc15921a609516818796b4ecbb813078bc7; do
+            docker pull "$image"
+            docker tag "$image" "${image%@*}"
+          done
+
+          labels=(--label "floz.qa.owner=$owner" --label floz.qa.disposable=true)
+          pg=$(docker run -d --pull=never --name "floz-e2e-pg-$owner" "${labels[@]}" \
+            -p 127.0.0.1::5432 --tmpfs /var/lib/postgresql/data \
+            -e "POSTGRES_DB=$db" -e POSTGRES_USER=postgres -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine)
+          redis=$(docker run -d --pull=never --name "floz-e2e-redis-$owner" "${labels[@]}" \
+            -p 127.0.0.1::6379 --tmpfs /data redis:7-alpine)
+          timeout 60s bash -c 'until docker exec "$1" pg_isready -h 127.0.0.1 -U postgres -d "$2" && docker exec "$3" redis-cli ping | grep -qx PONG; do sleep 1; done' _ "$pg" "$db" "$redis"
+
+          export FLOZ_QA_OWNER="$owner" FLOZ_QA_DATABASE_CONTAINER="$pg" FLOZ_QA_REDIS_CONTAINER="$redis"
+          export DATABASE_URL="postgres://postgres@$(docker port "$pg" 5432/tcp)/$db"
+          export REDIS_URL="redis://$(docker port "$redis" 6379/tcp)"
+          pnpm --filter @floz/database exec tsx -e "import { assertQaDatabase } from '../apps/web/e2e-environment.ts'; assertQaDatabase()"
+          pnpm --filter @floz/database migrate
+          pnpm test
       - run: pnpm build
         env:
           NEXT_PUBLIC_API_URL: https://api.example.com

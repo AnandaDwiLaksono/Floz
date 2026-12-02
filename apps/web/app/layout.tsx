@@ -1,13 +1,15 @@
 import './globals.css';
 import React from 'react';
-import { Plus_Jakarta_Sans } from 'next/font/google';
+import localFont from 'next/font/local';
 import { AuthProvider } from '../lib/auth-context';
 import { Shell } from '../components/shell';
 import { ThemeProvider } from '../components/ui/theme-provider';
 
-const plusJakartaSans = Plus_Jakarta_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+// Google Fonts v2.071 (OFL), vendored to keep builds independent of the CDN.
+const plusJakartaSans = localFont({
+  src: './fonts/plus-jakarta-sans.woff2',
+  weight: '400 700',
+  adjustFontFallback: 'Arial',
   variable: '--font-plus-jakarta-sans',
   display: 'swap',
 });

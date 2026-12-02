@@ -7,7 +7,7 @@
   },
   "scripts": {
     "lint": "pnpm -r lint",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm -r --filter \"*^...\" build && pnpm -r typecheck",
     "test": "pnpm -r --workspace-concurrency=1 test",
     "build": "pnpm -r build"
   },
